@@ -1,0 +1,11 @@
+[package]
+name = "basilisk2-prefs"
+version = "0.1.0"
+edition = "2021"
+description = "Modern preferences editor for Basilisk II"
+
+[dependencies]
+gtk4 = { version = "0.10", features = ["v4_10"] }
+
+[profile.release]
+strip = true

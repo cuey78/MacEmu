@@ -1,0 +1,7 @@
+# Build artifacts
+BasiliskII/src/build/
+basilisk2-prefs/target/
+
+# Editor/OS cruft
+*.swp
+.DS_Store
