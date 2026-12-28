@@ -385,8 +385,8 @@ static void usage(const char *prg_name)
 		"  --rominfo\n    dump ROM information\n"
 		"  --switch SWITCH_PATH\n    vde_switch address\n"
 		"  --audiodev DEVICE\n    audio device (PipeWire/ALSA/Pulse, default=system default)\n"
-		"  --gl\n    use OpenGL + FSR 1 render backend\n"
-		"  --vulkan\n    use Vulkan + FSR 1 render backend\n", prg_name
+		"  --gl\n    use OpenGL render backend\n"
+		"  --vulkan\n    use Vulkan render backend\n", prg_name
 	);
 	LoadPrefs(NULL); // read the prefs file so PrefsPrintUsage() will print the correct default values
 	PrefsPrintUsage();

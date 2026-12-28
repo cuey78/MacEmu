@@ -126,6 +126,13 @@ pub fn window_scale_choices() -> Vec<(String, i64)> {
     vec![("1x".into(), 1), ("2x".into(), 2), ("4x".into(), 4)]
 }
 
+pub fn filter_choices() -> Vec<(String, i64)> {
+    vec![
+        ("Nearest (crisp)".into(), 0),
+        ("Linear (smooth)".into(), 1),
+    ]
+}
+
 pub fn keyboard_choices() -> Vec<(String, i64)> {
     vec![
         ("Apple Desktop Bus (standard)".into(), 5),

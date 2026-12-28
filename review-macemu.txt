@@ -1,0 +1,786 @@
+/*
+* video_gl.h - OpenGL render backend (hardware blit scaling)
+*
+* Basilisk II (C) 1997-2008 Christian Bauer
+*
+* This program is free software; you can redistribute it and/or modify
+* it under the terms of the GNU General Public License as published by
+* the Free Software Foundation; either version 2 of the License, or
+* (at your option) any later version.
+*
+* This program is distributed in the hope that it will be useful,
+* but WITHOUT ANY WARRANTY; without even the implied warranty of
+* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+* GNU General Public License for more details.
+*
+* You should have received a copy of the GNU General Public License
+* along with this program; if not, write to the Free Software
+* Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
+*/
+#ifndef VIDEO_GL_H
+#define VIDEO_GL_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+/*
+* gl_video_init
+* Create an OpenGL context on the given SDL window and create the
+* guest-sized texture + FBO used for blit scaling. Returns 1 on
+* success, 0 on failure (caller should fall back to the SDL_Renderer
+* path). Must be called after the window exists and before any
+* gl_video_present() call.
+*/
+int gl_video_init(void *sdl_window);
+/*
+* gl_video_available
+* Returns 1 if the GL backend was successfully initialised.
+*/
+int gl_video_available(void);
+/*
+* gl_video_set_size
+* Inform the backend of the guest (internal) resolution and the current
+* window size. Called whenever the video mode or window changes.
+*/
+void gl_video_set_size(int guest_w, int guest_h, int win_w, int win_h);
+/*
+* gl_video_present
+* Upload the host surface pixels (RGBA/ABGR 32-bit, given by pitch) for
+* the dirty rect into the guest-sized texture, then blit it to the
+* window framebuffer with glBlitFramebuffer, scaled to the window
+* (nearest at scale 1, linear when upscaled). Returns 0 on success,
+* -1 on error.
+*
+* pixels: pointer to the top-left of the dirty rect within host_surface
+* pitch: bytes per row of host_surface
+* rect: dirty rect in guest-pixel coordinates (x,y,w,h)
+*/
+int gl_video_present(const void *pixels, int pitch, int x, int y, int w, int h);
+/*
+* gl_video_shutdown
+* Destroy all GL resources.
+*/
+void gl_video_shutdown(void);
+#ifdef __cplusplus
+}
+#endif
+#endif /* VIDEO_GL_H */
+Show more
+This is the OpenGL header , rather than the implementation ( video_gl.cpp ), but it already reveals something important when compared with your Vulkan backend.
+OpenGL vs Vulkan: an important difference
+Your OpenGL interface explicitly defines dirty-rectangle uploads:
+C++
+pixels : pointer to the top - left of the dirty rect within host_surface
+pitch : bytes per row of host_surface
+rect : dirty rect in guest - pixel coordinates ( x , y , w , h )
+That is a much clearer contract than the Vulkan interface we reviewed.
+Feature
+OpenGL header
+Vulkan implementation reviewed
+Dirty rectangle
+Explicitly supported
+Currently uploads entire framebuffer
+Pixel pointer
+Starts at dirty rectangle
+Needs call-site verification
+Row pitch
+Explicit
+Staging buffer handling
+Scaling
+glBlitFramebuffer
+vkCmdBlitImage
+Filtering
+Nearest / linear
+Nearest / linear
+Aspect ratio
+Implied by implementation
+Aspect-fit calculation
+Error handling
+Returns -1
+Several Vulkan errors only logged
+Three things I want to verify
+Dirty rectangle correctness: OpenGL expects pixels to point to the dirty rectangle's top-left. We need to verify the implementation handles row pitch and offsets correctly.
+Framebuffer orientation: OpenGL's framebuffer coordinate origin is normally bottom-left, while SDL surface data is generally top-left. The implementation needs to account for that when uploading and blitting.
+Scaling consistency: Both backends should produce the same output, including aspect-fit positioning, filtering and black borders.
+One design detail: your current UI state indicates integer scaling, nearest filtering and aspect-fit. I'd preserve those as the intended defaults rather than letting the two backends independently choose their behaviour.
+Next, send video_gl.cpp . I can then compare the actual implementations and identify which backend has the more reliable upload, scaling and presentation logic. I won't recommend changing the Vulkan implementation until we've checked that both backends follow the same interface contract.
+/*
+* video_gl.cpp - OpenGL render backend (hardware blit scaling)
+*
+* Basilisk II (C) 1997-2008 Christian Bauer
+*
+* This program is free software; you can redistribute it and/or modify
+* it under the terms of the GNU General Public License as published by
+* the Free Software Foundation; either version 2 of the License, or
+* (at your option) any later version.
+*
+* This program is distributed in the hope that it will be useful,
+* but WITHOUT ANY WARRANTY; without even the implied warranty of
+* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+* GNU General Public License for more details.
+*
+* You should have received a copy of the GNU General Public License
+* along with this program; if not, write to the Free Software
+* Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
+*
+* Design notes
+* ------------
+* No shaders and no FSR pass: the guest frame is uploaded to a guest-sized
+* texture, attached to an FBO, and blitted to the default framebuffer with
+* glBlitFramebuffer, which scales it to the window (nearest or linear per
+* window_scale). This is the same structure as the standalone sdl_renderer
+* demo, adapted to our init/available/set_size/present/shutdown API and the
+* dirty-rect upload.
+*/
+#include "config.h"
+#include <SDL.h>
+#include <cstdio>
+#include <cstring>
+#define GL_GLEXT_PROTOTYPES
+#include <GL/gl.h>
+#include <GL/glext.h>
+#ifdef __APPLE__
+#include <OpenGL/gl3.h>
+#include <OpenGL/gl3ext.h>
+#else
+#include <GL/glcorearb.h>
+#endif
+#include "video_gl.h"
+#ifdef ENABLE_OPENGL
+/* ------------------------------------------------------------------------
+* GL object handles
+* ---------------------------------------------------------------------- */
+static bool gl_ready = false;
+static GLuint tex = 0; /* guest frame, guest-sized */
+static GLuint fbo = 0; /* FBO attaching tex for blit-read */
+static int guest_w = 0, guest_h = 0;
+static int win_w = 0, win_h = 0;
+static int tex_w = 0, tex_h = 0; /* current allocated texture dims */
+static int scale = 1; /* 1 = nearest, 2+ = linear upscale */
+static SDL_Window *gl_window = NULL;
+static SDL_GLContext gl_context = NULL;
+/* ------------------------------------------------------------------------
+* Public API
+* ---------------------------------------------------------------------- */
+int gl_video_init(void *sdl_window)
+{
+if (!sdl_window) return 0;
+gl_window = (SDL_Window *)sdl_window;
+/* 3.3 compat context: FBO + glBlitFramebuffer need no extensions, and
+* compat keeps the legacy calls (glBegin etc.) working for debugging. */
+SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+gl_context = SDL_GL_CreateContext(gl_window);
+if (!gl_context) {
+printf("GL: SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+return 0;
+}
+SDL_GL_MakeCurrent(gl_window, gl_context);
+SDL_GL_SetSwapInterval(1);
+printf("GL renderer: %s\n", (const char *)glGetString(GL_RENDERER));
+glGenTextures(1, &tex);
+glBindTexture(GL_TEXTURE_2D, tex);
+glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+glGenFramebuffers(1, &fbo);
+gl_ready = true;
+return 1;
+}
+int gl_video_available(void)
+{
+return gl_ready ? 1 : 0;
+}
+void gl_video_set_size(int gw, int gh, int ww, int wh)
+{
+guest_w = gw;
+guest_h = gh;
+win_w = ww;
+win_h = wh;
+/* Derive the upscale factor from the window/guest ratio. */
+if (guest_w > 0 && guest_h > 0) {
+int s = ww / guest_w;
+scale = (s >= 2) ? s : 1;
+}
+}
+int gl_video_present(const void *pixels, int pitch, int x, int y, int w, int h)
+{
+if (!gl_ready || !pixels) return -1;
+/* Ensure our GL context is current. */
+if (gl_window && gl_context)
+SDL_GL_MakeCurrent(gl_window, gl_context);
+/* Use actual drawable size (handles Wayland/HiDPI and resizes). */
+int dw = win_w, dh = win_h;
+if (gl_window) SDL_GetWindowSizeInPixels(gl_window, &dw, &dh);
+if (dw <= 0) dw = win_w;
+if (dh <= 0) dh = win_h;
+/* (Re)allocate the texture and attach it to the FBO when the guest
+* size changes. glTexSubImage2D needs existing storage, so allocate
+* with a null upload first. */
+if (guest_w > 0 && guest_h > 0 && (guest_w != tex_w || guest_h != tex_h)) {
+glBindTexture(GL_TEXTURE_2D, tex);
+glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, guest_w, guest_h, 0,
+GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
+glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+GL_TEXTURE_2D, tex, 0);
+tex_w = guest_w;
+tex_h = guest_h;
+printf("GL: alloc tex=%u fbo=%u err=0x%x status=0x%x\n",
+tex, fbo, glGetError(), glCheckFramebufferStatus(GL_FRAMEBUFFER));
+}
+/* Upload the dirty rect into the guest-sized texture. The host surface is
+* ABGR in memory (masks R=0xFF0000,G=0xFF00,B=0xFF at 32bpp), so convert
+* each pixel to a packed ABGR word and upload with GL_BGRA packing: the
+* bytes then land in the texture as R,G,B,A. */
+glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+glBindTexture(GL_TEXTURE_2D, tex);
+static uint32_t *scratch = NULL;
+static int scratch_w = 0, scratch_h = 0;
+if (w > scratch_w || h > scratch_h) {
+delete[] scratch;
+scratch_w = w > scratch_w ? w : scratch_w;
+scratch_h = h > scratch_h ? h : scratch_h;
+scratch = new uint32_t[scratch_w * scratch_h];
+}
+const uint32_t *base = static_cast<const uint32_t *>(pixels);
+for (int row = 0; row < h; row++) {
+const uint32_t *srow = base + (y + row) * (pitch / 4) + x;
+for (int col = 0; col < w; col++) {
+uint32_t p = srow[col];
+scratch[row * w + col] = (p & 0xFF000000u) | (p & 0xFF0000u) | (p & 0xFF00u) | (p & 0xFFu);
+}
+}
+glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h,
+GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, scratch);
+/* Aspect-fit the guest frame inside the window, centred. */
+int rw = dw, rh = dh, rx = 0, ry = 0;
+if (guest_w > 0 && guest_h > 0 && dw > 0 && dh > 0) {
+double ar = (double)guest_w / (double)guest_h;
+if ((double)dw / (double)dh > ar) {
+rh = dh;
+rw = (int)(dh * ar);
+} else {
+rw = dw;
+rh = (int)(dw / ar);
+}
+rx = (dw - rw) / 2;
+ry = (dh - rh) / 2;
+}
+/* Blit guest texture -> window. Destination Y is flipped: SDL rows run
+* top-down, GL bottom-up. */
+glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+glViewport(0, 0, dw, dh);
+glDisable(GL_SCISSOR_TEST);
+glClearColor(0, 0, 0, 1);
+glClear(GL_COLOR_BUFFER_BIT);
+glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+glBlitFramebuffer(0, 0, tex_w, tex_h,
+rx, dh - ry, rx + rw, dh - ry - rh,
+GL_COLOR_BUFFER_BIT,
+scale > 1 ? GL_LINEAR : GL_NEAREST);
+if (gl_window) SDL_GL_SwapWindow(gl_window);
+return 0;
+}
+void gl_video_shutdown(void)
+{
+if (!gl_ready) return;
+if (fbo) glDeleteFramebuffers(1, &fbo);
+if (tex) glDeleteTextures(1, &tex);
+if (gl_context) {
+SDL_GL_MakeCurrent(gl_window, NULL);
+SDL_GL_DestroyContext(gl_context);
+gl_context = NULL;
+}
+gl_window = NULL;
+gl_ready = false;
+tex = fbo = 0;
+tex_w = tex_h = 0;
+}
+#else /* !ENABLE_OPENGL */
+int gl_video_init(void *) { return 0; }
+int gl_video_available(void) { return 0; }
+void gl_video_set_size(int, int, int, int) {}
+int gl_video_present(const void *, int, int, int, int, int) { return -1; }
+void gl_video_shutdown(void) {}
+#endif /* ENABLE_OPENGL */
+Show more
+Now that I have both implementations, there are some important findings. Your OpenGL backend is actually further along than the Vulkan backend in a couple of areas, particularly dirty-rectangle uploads and HiDPI handling. However, I wouldn't call either implementation production-ready just yet.
+The overall design is sound: upload the guest framebuffer to a GPU texture, then use a hardware blit to scale it into the window. You don't need shaders or FSR to achieve that.
+1. OpenGL implementation review
+Good design
+What's working well
+Uses a guest-sized texture, avoiding unnecessary texture reallocations.
+Uses glTexSubImage2D for dirty-region updates.
+Uses glBlitFramebuffer for hardware scaling.
+Clears the destination framebuffer to black, avoiding undefined letterbox regions.
+Uses SDL_GetWindowSizeInPixels() for HiDPI and Wayland drawable dimensions.
+Correctly accounts for the vertical orientation difference when blitting.
+Has a straightforward API that is easy to integrate into Basilisk II.
+There are, however, several issues worth fixing.
+2. Critical issues
+A. The dirty rectangle coordinates are being applied twice
+Your header says pixels points to the top-left of the dirty rectangle, but the implementation does this:
+C++
+const uint32_t * base = static_cast<const uint32_t *> ( pixels );
+const uint32_t * srow = base + ( y + row ) * ( pitch / 4 ) + x ;
+If the pointer really is already offset to the dirty rectangle, this applies x and y a second time.
+You need to establish one consistent contract:
+Either pixels points to the beginning of the full framebuffer.
+Or pixels points to the beginning of the dirty rectangle.
+The current header and implementation disagree.
+B. The scratch buffer has an allocation-overflow problem
+C++
+scratch = new uint32_t [ scratch_w * scratch_h ];
+The multiplication is performed using int . Large dimensions could overflow, and allocation failure isn't handled.
+Also, the buffer is never released during shutdown.
+I'd remove the scratch buffer entirely if possible. glPixelStorei with an appropriate row length and pointer offset can upload directly from the host surface, avoiding a CPU copy.
+C. The pixel conversion is effectively a no-op
+C++
+scratch [ row * w + col ] =
+( p & 0xFF000000u ) |
+( p & 0xFF0000u ) |
+( p & 0xFF00u ) |
+( p & 0xFFu );
+This copies the original pixel unchanged.
+The comments claim conversion to packed ABGR, but no channel conversion actually happens. This might still produce correct colours because of the chosen GL upload format, but the comments and implementation don't agree.
+We need to verify the actual SDL surface masks before changing this.
+D. Texture allocation doesn't validate the framebuffer
+You call:
+C++
+glCheckFramebufferStatus ( GL_FRAMEBUFFER )
+but only print the result. If the FBO is incomplete, the backend continues anyway.
+It should fail cleanly and allow the SDL renderer fallback to take over.
+3. More OpenGL issues
+E. Your scaling selection doesn't match your stated scaling behaviour
+Currently:
+C++
+int s = ww / guest_w ;
+scale = ( s >= 2 ) ? s : 1 ;
+Then:
+C++
+scale > 1 ? GL_LINEAR : GL_NEAREST
+This means:
+1× scaling uses nearest.
+2× or greater uses linear.
+Fractional scaling can still occur because the destination rectangle is aspect-fitted independently.
+So scale isn't really an integer scaling mode. It's just a rough filter-selection heuristic.
+Given your intended nearest-neighbour default, I'd separate these concepts:
+Scaling mode: aspect-fit or integer scaling.
+Filter: nearest or linear.
+That way, changing the window size doesn't silently change the filtering algorithm.
+F. GL initialization doesn't properly validate success
+These operations aren't checked:
+C++
+SDL_GL_MakeCurrent ( gl_window , gl_context );
+glGenTextures ( 1 , & tex );
+glGenFramebuffers ( 1 , & fbo );
+If context activation fails, subsequent GL calls may not operate on the intended context. Likewise, a failed texture or FBO allocation shouldn't result in gl_ready = true .
+G. The context profile isn't explicitly requested
+Your comment says:
+C++
+/* 3.3 compat context */
+But you only request the major and minor versions.
+You should explicitly request SDL_GL_CONTEXT_PROFILE_COMPATIBILITY if you intend to retain compatibility functionality. Otherwise, the comment promises something the code hasn't actually requested.
+H. Shutdown doesn't release everything
+The scratch buffer is leaked, and shutdown assumes the GL context is still available and usable.
+I'd make shutdown idempotent, activate the context before deleting GL resources, release CPU allocations, and reset all dimensions and handles.
+4. Comparing the two backends
+OpenGL currently ahead
+Area
+OpenGL
+Vulkan
+Dirty rectangle
+Implemented, contract mismatch
+Not implemented
+HiDPI
+Explicit drawable-size query
+Needs verification
+Black letterboxing
+Implemented
+Needs correction
+GPU scaling
+Hardware framebuffer blit
+Hardware image blit
+Resource management
+Needs improvement
+Needs significant improvement
+Error handling
+Limited
+Limited
+Pixel conversion
+Unverified
+Unverified
+Filtering
+Nearest/linear heuristic
+Nearest/linear heuristic
+Complexity
+Lower
+Higher
+The OpenGL implementation is the better starting point for establishing the expected rendering behaviour. Vulkan should match that behaviour rather than develop its own independent interpretation.
+5. The biggest opportunity: remove the CPU copy
+You can potentially eliminate the scratch buffer and upload dirty rectangles directly from the host framebuffer.
+For a full-framebuffer pointer, the general approach is:
+C++
+glPixelStorei ( GL_UNPACK_ALIGNMENT , 4 );
+glPixelStorei ( GL_UNPACK_ROW_LENGTH , pitch / 4 );
+const uint8_t * upload =
+static_cast<const uint8_t *> ( pixels ) + y * pitch + x * 4 ;
+glTexSubImage2D (
+GL_TEXTURE_2D ,
+0 ,
+x , y , w , h ,
+GL_BGRA ,
+GL_UNSIGNED_BYTE ,
+upload
+);
+glPixelStorei ( GL_UNPACK_ROW_LENGTH , 0 );
+This is an example for a full-framebuffer pointer and a host surface whose memory bytes are BGRA. It must not be substituted until we verify your actual pixel layout and pointer contract.
+That could remove:
+Per-pixel CPU processing.
+Scratch-buffer allocation.
+An additional memory copy.
+Unnecessary CPU overhead during emulation.
+For an emulator that continuously updates its display, that's worthwhile.
+6. What I'd standardise across both renderers
+I'd establish one shared rendering contract:
+Guest framebuffer dimensions are authoritative.
+Host pixels have a documented format and pitch.
+Dirty rectangles use guest-pixel coordinates.
+Both backends use the same pointer convention.
+Both backends calculate the same destination rectangle.
+Nearest-neighbour is the default filter.
+Integer scaling and aspect-fit are separate modes.
+Both backends clear unused window space to black.
+A failed hardware backend can fall back cleanly to SDL.
+One additional detail: dirty rectangle uploads must account for texture orientation consistently. Otherwise, partial updates can appear in the wrong vertical position even when full-frame rendering looks correct.
+7. What I need before recommending code changes
+There are two pieces of integration code I'd like to inspect:
+The code that calls gl_video_present() and vk_video_present() .
+The code that creates the SDL window and selects the rendering backend.
+Those will establish the actual framebuffer pointer convention, pixel format, pitch, dirty rectangle coordinates, and GL/Vulkan context lifecycle.
+My recommendation: don't rewrite either renderer yet. First establish a shared contract, fix the OpenGL upload path, then bring Vulkan into line with it. That gives MacEmu two interchangeable rendering backends rather than two implementations that happen to display the same image under ideal conditions.
+/* SDLMain.m - main entry point for our Cocoa-ized SDL app
+Initial Version: Darrell Walisser <dwaliss1@purdue.edu>
+Non-NIB-Code & other changes: Max Horn <max@quendi.de>
+Feel free to customize this file to suit your needs
+*/
+#include "SDL.h"
+#include "SDLMain.h"
+#include <sys/param.h> /* for MAXPATHLEN */
+#include <unistd.h>
+/* For some reaon, Apple removed setAppleMenu from the headers in 10.4,
+but the method still is there and works. To avoid warnings, we declare
+it ourselves here. */
+@interface NSApplication(SDL_Missing_Methods)
+- (void)setAppleMenu:(NSMenu *)menu;
+@end
+/* Use this flag to determine whether we use SDLMain.nib or not */
+#define SDL_USE_NIB_FILE 0
+/* Use this flag to determine whether we use CPS (docking) or not */
+#define SDL_USE_CPS 1
+#ifdef SDL_USE_CPS
+/* Portions of CPS.h */
+typedef struct CPSProcessSerNum
+{
+UInt32 lo;
+UInt32 hi;
+} CPSProcessSerNum;
+extern OSErr CPSGetCurrentProcess( CPSProcessSerNum *psn);
+extern OSErr CPSEnableForegroundOperation( CPSProcessSerNum *psn, UInt32 _arg2, UInt32 _arg3, UInt32 _arg4, UInt32 _arg5);
+extern OSErr CPSSetFrontProcess( CPSProcessSerNum *psn);
+#endif /* SDL_USE_CPS */
+static int gArgc;
+static char **gArgv;
+static BOOL gFinderLaunch;
+static BOOL gCalledAppMainline = FALSE;
+static NSString *getApplicationName(void)
+{
+const NSDictionary *dict;
+NSString *appName = 0;
+/* Determine the application name */
+dict = (const NSDictionary *)CFBundleGetInfoDictionary(CFBundleGetMainBundle());
+if (dict)
+appName = [dict objectForKey: @"CFBundleName"];
+if (![appName length])
+appName = [[NSProcessInfo processInfo] processName];
+return appName;
+}
+#if SDL_USE_NIB_FILE
+/* A helper category for NSString */
+@interface NSString (ReplaceSubString)
+- (NSString *)stringByReplacingRange:(NSRange)aRange with:(NSString *)aString;
+@end
+#endif
+@interface NSApplication (SDLApplication)
+@end
+@implementation NSApplication (SDLApplication)
+/* Invoked from the Quit menu item */
+- (void)terminate:(id)sender
+{
+/* Post a SDL_QUIT event */
+SDL_Event event;
+event.type = SDL_QUIT;
+SDL_PushEvent(&event);
+}
+@end
+/* The main class of the application, the application's delegate */
+@implementation SDLMain
+/* Set the working directory to the .app's parent directory */
+- (void) setupWorkingDirectory:(BOOL)shouldChdir
+{
+if (shouldChdir)
+{
+char parentdir[MAXPATHLEN];
+CFURLRef url = CFBundleCopyBundleURL(CFBundleGetMainBundle());
+CFURLRef url2 = CFURLCreateCopyDeletingLastPathComponent(0, url);
+if (CFURLGetFileSystemRepresentation(url2, 1, (UInt8 *)parentdir, MAXPATHLEN)) {
+chdir(parentdir); /* chdir to the binary app's parent */
+}
+CFRelease(url);
+CFRelease(url2);
+}
+}
+#if SDL_USE_NIB_FILE
+/* Fix menu to contain the real app name instead of "SDL App" */
+- (void)fixMenu:(NSMenu *)aMenu withAppName:(NSString *)appName
+{
+NSRange aRange;
+NSEnumerator *enumerator;
+NSMenuItem *menuItem;
+aRange = [[aMenu title] rangeOfString:@"SDL App"];
+if (aRange.length != 0)
+[aMenu setTitle: [[aMenu title] stringByReplacingRange:aRange with:appName]];
+enumerator = [[aMenu itemArray] objectEnumerator];
+while ((menuItem = [enumerator nextObject]))
+{
+aRange = [[menuItem title] rangeOfString:@"SDL App"];
+if (aRange.length != 0)
+[menuItem setTitle: [[menuItem title] stringByReplacingRange:aRange with:appName]];
+if ([menuItem hasSubmenu])
+[self fixMenu:[menuItem submenu] withAppName:appName];
+}
+}
+#else
+static void setApplicationMenu(void)
+{
+/* warning: this code is very odd */
+NSMenu *appleMenu;
+NSMenuItem *menuItem;
+NSString *title;
+NSString *appName;
+appName = getApplicationName();
+appleMenu = [[NSMenu alloc] initWithTitle:@""];
+/* Add menu items */
+title = [@"About " stringByAppendingString:appName];
+[appleMenu addItemWithTitle:title action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+[appleMenu addItem:[NSMenuItem separatorItem]];
+title = [@"Hide " stringByAppendingString:appName];
+[appleMenu addItemWithTitle:title action:@selector(hide:) keyEquivalent:@"h"];
+menuItem = (NSMenuItem *)[appleMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
+[menuItem setKeyEquivalentModifierMask:(NSAlternateKeyMask|NSCommandKeyMask)];
+[appleMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+[appleMenu addItem:[NSMenuItem separatorItem]];
+title = [@"Quit " stringByAppendingString:appName];
+[appleMenu addItemWithTitle:title action:@selector(terminate:) keyEquivalent:@"q"];
+/* Put menu into the menubar */
+menuItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+[menuItem setSubmenu:appleMenu];
+[[NSApp mainMenu] addItem:menuItem];
+/* Tell the application object that this is now the application menu */
+[NSApp setAppleMenu:appleMenu];
+/* Finally give up our references to the objects */
+[appleMenu release];
+[menuItem release];
+}
+/* Create a window menu */
+static void setupWindowMenu(void)
+{
+NSMenu *windowMenu;
+NSMenuItem *windowMenuItem;
+NSMenuItem *menuItem;
+windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+/* "Minimize" item */
+menuItem = [[NSMenuItem alloc] initWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+[windowMenu addItem:menuItem];
+[menuItem release];
+/* Put menu into the menubar */
+windowMenuItem = [[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""];
+[windowMenuItem setSubmenu:windowMenu];
+[[NSApp mainMenu] addItem:windowMenuItem];
+/* Tell the application object that this is now the window menu */
+[NSApp setWindowsMenu:windowMenu];
+/* Finally give up our references to the objects */
+[windowMenu release];
+[windowMenuItem release];
+}
+/* Replacement for NSApplicationMain */
+static void CustomApplicationMain (int argc, char **argv)
+{
+NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+SDLMain *sdlMain;
+/* Ensure the application object is initialised */
+[NSApplication sharedApplication];
+#ifdef SDL_USE_CPS
+{
+CPSProcessSerNum PSN;
+/* Tell the dock about us */
+if (!CPSGetCurrentProcess(&PSN))
+if (!CPSEnableForegroundOperation(&PSN,0x03,0x3C,0x2C,0x1103))
+if (!CPSSetFrontProcess(&PSN))
+[NSApplication sharedApplication];
+}
+#endif /* SDL_USE_CPS */
+/* Set up the menubar */
+[NSApp setMainMenu:[[[NSMenu alloc] init] autorelease]];
+setApplicationMenu();
+setupWindowMenu();
+/* Create SDLMain and make it the app delegate */
+sdlMain = [[SDLMain alloc] init];
+[NSApp setDelegate:sdlMain];
+/* Start the main event loop */
+[NSApp run];
+[sdlMain release];
+[pool release];
+}
+#endif
+/*
+* Catch document open requests...this lets us notice files when the app
+* was launched by double-clicking a document, or when a document was
+* dragged/dropped on the app's icon. You need to have a
+* CFBundleDocumentsType section in your Info.plist to get this message,
+* apparently.
+*
+* Files are added to gArgv, so to the app, they'll look like command line
+* arguments. Previously, apps launched from the finder had nothing but
+* an argv[0].
+*
+* This message may be received multiple times to open several docs on launch.
+*
+* This message is ignored once the app's mainline has been called.
+*/
+- (BOOL)application:(NSApplication *)theApplication openFile:(NSString *)filename
+{
+const char *temparg;
+size_t arglen;
+char *arg;
+char **newargv;
+if (!gFinderLaunch) /* MacOS is passing command line args. */
+return FALSE;
+if (gCalledAppMainline) /* app has started, ignore this document. */
+return FALSE;
+temparg = [filename UTF8String];
+arglen = SDL_strlen(temparg) + 1;
+arg = (char *) SDL_malloc(arglen);
+if (arg == NULL)
+return FALSE;
+newargv = (char **) realloc(gArgv, sizeof (char *) * (gArgc + 2));
+if (newargv == NULL)
+{
+SDL_free(arg);
+return FALSE;
+}
+gArgv = newargv;
+SDL_strlcpy(arg, temparg, arglen);
+gArgv[gArgc++] = arg;
+gArgv[gArgc] = NULL;
+return TRUE;
+}
+/* Called when the internal event loop has just started running */
+- (void) applicationDidFinishLaunching: (NSNotification *) note
+{
+int status;
+/* Set the working directory to the .app's parent directory */
+[self setupWorkingDirectory:gFinderLaunch];
+#if SDL_USE_NIB_FILE
+/* Set the main menu to contain the real app name instead of "SDL App" */
+[self fixMenu:[NSApp mainMenu] withAppName:getApplicationName()];
+#endif
+/* Hand off to main application code */
+gCalledAppMainline = TRUE;
+status = SDL_main (gArgc, gArgv);
+/* We're done, thank you for playing */
+exit(status);
+}
+@end
+@implementation NSString (ReplaceSubString)
+- (NSString *)stringByReplacingRange:(NSRange)aRange with:(NSString *)aString
+{
+unsigned int bufferSize;
+unsigned int selfLen = [self length];
+unsigned int aStringLen = [aString length];
+unichar *buffer;
+NSRange localRange;
+NSString *result;
+bufferSize = selfLen + aStringLen - aRange.length;
+buffer = (unichar *)NSAllocateMemoryPages(bufferSize*sizeof(unichar));
+/* Get first part into buffer */
+localRange.location = 0;
+localRange.length = aRange.location;
+[self getCharacters:buffer range:localRange];
+/* Get middle part into buffer */
+localRange.location = 0;
+localRange.length = aStringLen;
+[aString getCharacters:(buffer+aRange.location) range:localRange];
+/* Get last part into buffer */
+localRange.location = aRange.location + aRange.length;
+localRange.length = selfLen - localRange.location;
+[self getCharacters:(buffer+aRange.location+aStringLen) range:localRange];
+/* Build output string */
+r
+Show more
+This is useful, but there's an important distinction: SDLMain.m is the macOS application entry point, not the SDL window or renderer initialisation code. It tells us how MacEmu starts on macOS, but it doesn't yet establish how the OpenGL and Vulkan backends are selected or how framebuffer data reaches them.
+I did spot a few things worth addressing.
+1. SDLMain.m review
+A. Legacy Cocoa integration
+The file uses an older SDL/Cocoa application bootstrap:
+NSApplication and a custom application delegate.
+Carbon Process Manager calls through CPS.
+Manual Objective-C memory management.
+An older Finder document-open mechanism.
+This is understandable for a Basilisk II-derived application, but it is legacy infrastructure.
+The biggest concern is:
+Objective-C
+#define SDL_USE_CPS 1
+CPS is an old, private-ish macOS integration mechanism. I'd remove this dependency for a modern macOS build unless you have a specific compatibility requirement.
+B. Finder document opening
+Your openFile: implementation only accepts files before SDL_main() starts:
+Objective-C
+if ( gCalledAppMainline )
+return FALSE ;
+That means opening a disk image by double-clicking it after MacEmu is already running won't work through this handler.
+This is particularly relevant to your floppy-management system.
+I'd eventually implement a document-open event path that forwards files into the running emulator's event queue. That would allow macOS Finder integration to complement your overlay's disk insertion functionality.
+C. Working directory
+Objective-C
+[ self setupWorkingDirectory : gFinderLaunch ];
+This changes the working directory to the application's parent directory when launched from Finder.
+That can cause problems if configuration files, ROMs, disk images or resources are expected relative to the executable.
+I'd favour explicit resource/configuration paths rather than relying on the current working directory.
+D. Memory management
+The application uses manual retain/release, which is valid for older Objective-C builds.
+However, there are a few areas worth improving:
+gArgv and its allocated arguments aren't comprehensively released.
+realloc() is mixed with SDL allocation functions.
+The custom NSString category uses low-level page allocation unnecessarily.
+These aren't renderer blockers, so I'd keep them separate from the graphics work.
+2. What this tells us about the renderer
+We now have three separate areas:
+Application startup
+Reviewed
+SDLMain.m
+macOS application lifecycle, Finder launching and document opening.
+Rendering backends
+Reviewed
+video_gl.cpp and video_vk.cpp
+GPU texture uploads, dirty rectangles, scaling and presentation.
+SDL integration
+Still needed
+Window creation, pixel formats, backend selection and framebuffer presentation calls.
+3. The next file I want to inspect
+Rather than reviewing more macOS bootstrap code, I'd like to see the source where MacEmu creates its SDL window and initialises the video subsystem.
+Likely candidates include:
+video_sdl.cpp
+video.cpp
+main.cpp
+Your modified SDL video driver or renderer selection code.
+Most importantly, I want to find the actual calls to gl_video_present() and vk_video_present() .
+That will let me verify the dirty-rectangle pointer convention and pixel format instead of guessing.
+My priority would be to get the OpenGL and Vulkan renderers behaving identically across Fedora/Linux and macOS, while preserving the existing SDL renderer as a reliable fallback.

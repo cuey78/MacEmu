@@ -445,6 +445,15 @@ fn build_sections(app: &Rc<App>) -> Vec<(String, k::Widget)> {
         label: "Vulkan backend".into(), key: "vulkan_backend".into(),
         desc: "Use the Vulkan blit-scaling renderer.".into(),
     }, &g);
+    build_widget(app, &Widget::Combo {
+        label: "Scaling filter".into(), key: "video_filter".into(),
+        choices: schema::filter_choices(),
+        desc: "Nearest = crisp pixels; linear = smooth upscale.".into(),
+    }, &g);
+    build_widget(app, &Widget::Toggle {
+        label: "Integer scaling".into(), key: "video_integer_scale".into(),
+        desc: "Scale by whole factors only, with letterbox bars.".into(),
+    }, &g);
     out.push(("Display".into(), g.upcast_ref::<k::Widget>().clone()));
 
     // Sound

@@ -32,6 +32,7 @@
 #include <SDL.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glext.h>
@@ -47,6 +48,18 @@
 
 #ifdef ENABLE_OPENGL
 
+/* Resolve a GL function pointer, preferring the ES variant where available
+ * (macOS GL frameworks only expose the ES names for 3.x entry points). */
+static void *gl_proc(const char *name)
+{
+	void *p = (void *)SDL_GL_GetProcAddress(name);
+	if (!p) {
+		std::string es = std::string("gl") + name + "ES2";
+		p = (void *)SDL_GL_GetProcAddress(es.c_str());
+	}
+	return p;
+}
+
 /* ------------------------------------------------------------------------
  *  GL object handles
  * ---------------------------------------------------------------------- */
@@ -57,8 +70,17 @@ static int guest_w = 0, guest_h = 0;
 static int win_w = 0, win_h = 0;
 static int tex_w = 0, tex_h = 0;   /* current allocated texture dims */
 static int scale = 1;            /* 1 = nearest, 2+ = linear upscale */
+static int gl_linear = 0;        /* filter override: 0 nearest, 1 linear */
+static int gl_integer = 0;       /* 1 = integer scaling only */
 static SDL_Window *gl_window = NULL;
 static SDL_GLContext gl_context = NULL;
+
+/* glBlitFramebuffer is core in GL 3.0 but not always exposed by the
+ * legacy headers; resolve it like the rest of the 3.x entry points. */
+typedef void (APIENTRYP PFNGLBLITFRAMEBUFFERPROC)(GLint, GLint, GLint, GLint,
+												  GLint, GLint, GLint, GLint,
+												  GLbitfield, GLenum);
+static PFNGLBLITFRAMEBUFFERPROC glBlitFramebuffer_fn = NULL;
 
 /* ------------------------------------------------------------------------
  *  Public API
@@ -73,12 +95,18 @@ int gl_video_init(void *sdl_window)
 	 * compat keeps the legacy calls (glBegin etc.) working for debugging. */
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
 	gl_context = SDL_GL_CreateContext(gl_window);
 	if (!gl_context) {
 		printf("GL: SDL_GL_CreateContext failed: %s\n", SDL_GetError());
 		return 0;
 	}
-	SDL_GL_MakeCurrent(gl_window, gl_context);
+	if (!SDL_GL_MakeCurrent(gl_window, gl_context)) {
+		printf("GL: SDL_GL_MakeCurrent failed: %s\n", SDL_GetError());
+		SDL_GL_DestroyContext(gl_context);
+		gl_context = NULL;
+		return 0;
+	}
 	SDL_GL_SetSwapInterval(1);
 	printf("GL renderer: %s\n", (const char *)glGetString(GL_RENDERER));
 
@@ -86,6 +114,32 @@ int gl_video_init(void *sdl_window)
 	glBindTexture(GL_TEXTURE_2D, tex);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 	glGenFramebuffers(1, &fbo);
+	/* No texture is attached yet, so the FBO is only checked for
+	 * completeness once the guest-sized texture is attached in
+	 * gl_video_present(). */
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if (!tex || !fbo) {
+		printf("GL: glGenTextures/glGenFramebuffers failed\n");
+		if (fbo) glDeleteFramebuffers(1, &fbo);
+		if (tex) glDeleteTextures(1, &tex);
+		fbo = tex = 0;
+		SDL_GL_MakeCurrent(gl_window, NULL);
+		SDL_GL_DestroyContext(gl_context);
+		gl_context = NULL;
+		return 0;
+	}
+
+	glBlitFramebuffer_fn = (PFNGLBLITFRAMEBUFFERPROC)gl_proc("BlitFramebuffer");
+	if (!glBlitFramebuffer_fn) {
+		printf("GL: glBlitFramebuffer unavailable\n");
+		glDeleteFramebuffers(1, &fbo);
+		glDeleteTextures(1, &tex);
+		fbo = tex = 0;
+		SDL_GL_MakeCurrent(gl_window, NULL);
+		SDL_GL_DestroyContext(gl_context);
+		gl_context = NULL;
+		return 0;
+	}
 
 	gl_ready = true;
 	return 1;
@@ -110,6 +164,9 @@ void gl_video_set_size(int gw, int gh, int ww, int wh)
 	}
 }
 
+void gl_video_set_filter(int linear) { gl_linear = linear ? 1 : 0; }
+void gl_video_set_integer_scale(int on) { gl_integer = on ? 1 : 0; }
+
 int gl_video_present(const void *pixels, int pitch, int x, int y, int w, int h)
 {
 	if (!gl_ready || !pixels) return -1;
@@ -123,6 +180,15 @@ int gl_video_present(const void *pixels, int pitch, int x, int y, int w, int h)
 	if (gl_window) SDL_GetWindowSizeInPixels(gl_window, &dw, &dh);
 	if (dw <= 0) dw = win_w;
 	if (dh <= 0) dh = win_h;
+
+	/* Clamp the dirty rect to the guest frame so we never read past the
+	 * end of a host-surface row or write outside the texture. */
+	if (guest_w <= 0 || guest_h <= 0) return -1;
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x >= guest_w || y >= guest_h || w <= 0 || h <= 0) return 0;
+	if (w > guest_w - x) w = guest_w - x;
+	if (h > guest_h - y) h = guest_h - y;
 
 	/* (Re)allocate the texture and attach it to the FBO when the guest
 	 * size changes.  glTexSubImage2D needs existing storage, so allocate
@@ -140,36 +206,35 @@ int gl_video_present(const void *pixels, int pitch, int x, int y, int w, int h)
 			   tex, fbo, glGetError(), glCheckFramebufferStatus(GL_FRAMEBUFFER));
 	}
 
-	/* Upload the dirty rect into the guest-sized texture. The host surface is
-	 * ABGR in memory (masks R=0xFF0000,G=0xFF00,B=0xFF at 32bpp), so convert
-	 * each pixel to a packed ABGR word and upload with GL_BGRA packing: the
-	 * bytes then land in the texture as R,G,B,A. */
+	/* Upload the dirty rect into the guest-sized texture. The host surface
+	 * is ARGB8888 in memory (masks A=0xFF000000, R=0xFF0000, G=0xFF00,
+	 * B=0xFF), and the texture is created with GL_BGRA +
+	 * GL_UNSIGNED_INT_8_8_8_8_REV packing, which reads each 32-bit word as
+	 * B,G,R,A bytes — so the words can be uploaded as-is, no conversion
+	 * pass needed. GL_UNPACK_ROW_LENGTH lets us upload the dirty rect
+	 * straight from the host surface, skipping the scratch copy. */
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
 	glBindTexture(GL_TEXTURE_2D, tex);
-	static uint32_t *scratch = NULL;
-	static int scratch_w = 0, scratch_h = 0;
-	if (w > scratch_w || h > scratch_h) {
-		delete[] scratch;
-		scratch_w = w > scratch_w ? w : scratch_w;
-		scratch_h = h > scratch_h ? h : scratch_h;
-		scratch = new uint32_t[scratch_w * scratch_h];
-	}
-	const uint32_t *base = static_cast<const uint32_t *>(pixels);
-	for (int row = 0; row < h; row++) {
-		const uint32_t *srow = base + (y + row) * (pitch / 4) + x;
-		for (int col = 0; col < w; col++) {
-			uint32_t p = srow[col];
-			scratch[row * w + col] = (p & 0xFF000000u) | (p & 0xFF0000u) | (p & 0xFF00u) | (p & 0xFFu);
-		}
-	}
 	glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h,
-					GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, scratch);
+					GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
+					static_cast<const uint8_t *>(pixels) +
+						(size_t)y * pitch + (size_t)x * 4);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 
-	/* Aspect-fit the guest frame inside the window, centred. */
+	/* Aspect-fit the guest frame inside the window, centred. With integer
+	 * scaling, snap the scale factor to an integer instead. */
 	int rw = dw, rh = dh, rx = 0, ry = 0;
 	if (guest_w > 0 && guest_h > 0 && dw > 0 && dh > 0) {
 		double ar = (double)guest_w / (double)guest_h;
-		if ((double)dw / (double)dh > ar) {
+		if (gl_integer) {
+			int s = dw / guest_w;
+			if (dh / guest_h < s) s = dh / guest_h;
+			if (s < 1) s = 1;
+			rw = guest_w * s;
+			rh = guest_h * s;
+		}
+		else if ((double)dw / (double)dh > ar) {
 			rh = dh;
 			rw = (int)(dh * ar);
 		} else {
@@ -188,10 +253,10 @@ int gl_video_present(const void *pixels, int pitch, int x, int y, int w, int h)
 	glClearColor(0, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-	glBlitFramebuffer(0, 0, tex_w, tex_h,
+	glBlitFramebuffer_fn(0, 0, tex_w, tex_h,
 					  rx, dh - ry, rx + rw, dh - ry - rh,
 					  GL_COLOR_BUFFER_BIT,
-					  scale > 1 ? GL_LINEAR : GL_NEAREST);
+					  gl_linear ? GL_LINEAR : GL_NEAREST);
 	if (gl_window) SDL_GL_SwapWindow(gl_window);
 	return 0;
 }
@@ -199,6 +264,9 @@ int gl_video_present(const void *pixels, int pitch, int x, int y, int w, int h)
 void gl_video_shutdown(void)
 {
 	if (!gl_ready) return;
+	/* GL resource deletion needs a current context. */
+	if (gl_window && gl_context)
+		SDL_GL_MakeCurrent(gl_window, gl_context);
 	if (fbo) glDeleteFramebuffers(1, &fbo);
 	if (tex) glDeleteTextures(1, &tex);
 	if (gl_context) {

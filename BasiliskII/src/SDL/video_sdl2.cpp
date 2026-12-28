@@ -773,6 +773,22 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 	use_vk_backend = 0;
 #endif
 
+	/* Scaling options, independent of window size (review item E): the
+	 * filter and the integer-scaling mode are configured, not derived from
+	 * the window/guest ratio. video_filter: 0 = nearest, 1 = linear. */
+	int lin = (PrefsFindInt32("video_filter") != 0) ? 1 : 0;
+	int integ = PrefsFindBool("video_integer_scale") ? 1 : 0;
+	if (use_gl_backend) {
+		gl_video_set_filter(lin);
+		gl_video_set_integer_scale(integ);
+	}
+#ifdef ENABLE_VULKAN
+	else if (use_vk_backend) {
+		vk_video_set_filter(lin);
+		vk_video_set_integer_scale(integ);
+	}
+#endif
+
 	if (!sdl_window) {
 		if (use_gl_backend)
 			window_flags |= SDL_WINDOW_OPENGL;

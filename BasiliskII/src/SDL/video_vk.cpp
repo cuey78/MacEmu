@@ -77,6 +77,8 @@ static int  g_guest_w = 0, g_guest_h = 0;
 static int  g_win_w   = 0, g_win_h   = 0;
 static int  g_ready   = 0;
 static int  g_scale   = 1;
+static int  g_linear  = 0;       /* filter override: 0 nearest, 1 linear */
+static int  g_integer = 0;       /* 1 = integer scaling only */
 static bool g_swap_dirty = false;
 
 /* ------------------------------------------------------------------------ */
@@ -147,6 +149,7 @@ static VkResult create_src_image(int w, int h) {
 		g_src_view = VK_NULL_HANDLE;
 		g_src_image = VK_NULL_HANDLE;
 		g_src_mem = VK_NULL_HANDLE;
+		g_src_w = g_src_h = 0;
 	}
 	VkImageCreateInfo ci = {};
 	ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -421,6 +424,9 @@ void vk_video_set_size(int guest_w, int guest_h, int win_w, int win_h) {
 		g_swap_dirty = true;
 }
 
+void vk_video_set_filter(int linear) { g_linear = linear ? 1 : 0; }
+void vk_video_set_integer_scale(int on) { g_integer = on ? 1 : 0; }
+
 /* ------------------------------------------------------------------------ */
 /*  Present                                                                   */
 /* ------------------------------------------------------------------------ */
@@ -442,21 +448,19 @@ int vk_video_present(const void *pixels, int pitch, int x, int y, int w, int h) 
 	}
 
 	/* Copy the full host surface into the staging buffer (row by row so we
-	 * never read past the end of the last row). The host surface is ABGR in
-	 * memory (masks R=0xFF0000,G=0xFF00,B=0xFF at 32bpp), so convert each
-	 * pixel to packed ABGR and upload as R8G8B8A8_UNORM: the bytes then land
-	 * in the image as R,G,B,A. */
+	 * never read past the end of the last row). The host surface is ARGB8888
+	 * in memory (masks A=0xFF000000, R=0xFF0000, G=0xFF00, B=0xFF) and the
+	 * source image is B8G8R8A8, whose byte order is B,G,R,A — the same as
+	 * the host words read little-endian — so pixels copy verbatim. */
 	VkDeviceSize sz = (VkDeviceSize)g_guest_w * g_guest_h * 4;
 	if (g_staging_sz < sz) {
 		if (create_staging(sz) != VK_SUCCESS) return -1;
 	}
+	const int copy_w = g_guest_w < pitch / 4 ? g_guest_w : pitch / 4;
 	for (int row = 0; row < g_guest_h; row++) {
-		const uint32_t *srow = (const uint32_t *)((const char *)pixels + (size_t)row * pitch);
-		uint32_t *drow = (uint32_t *)((char *)g_staging_map + (size_t)row * g_guest_w * 4);
-		for (int col = 0; col < g_guest_w; col++) {
-			uint32_t p = srow[col];
-			drow[col] = (p & 0xFF000000u) | (p & 0xFF0000u) | (p & 0xFF00u) | (p & 0xFFu);
-		}
+		const uint8_t *srow = (const uint8_t *)((const char *)pixels + (size_t)row * pitch);
+		uint8_t *drow = (uint8_t *)((char *)g_staging_map + (size_t)row * g_guest_w * 4);
+		memcpy(drow, srow, (size_t)copy_w * 4);
 	}
 
 	uint32_t present_idx = 0;
@@ -490,12 +494,20 @@ int vk_video_present(const void *pixels, int pitch, int x, int y, int w, int h) 
 			VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
-	/* Blit guest image -> swapchain image (aspect-fit, centred). */
+	/* Blit guest image -> swapchain image (aspect-fit, centred). With
+	 * integer scaling, snap the scale factor to an integer instead. */
 	int dw = (int)g_extent.width, dh = (int)g_extent.height;
 	int rw = dw, rh = dh, rx = 0, ry = 0;
 	if (g_guest_w > 0 && g_guest_h > 0 && dw > 0 && dh > 0) {
 		double a = (double)g_guest_w / (double)g_guest_h;
-		if ((double)dw / (double)dh > a) { rh = dh; rw = (int)(dh * a); }
+		if (g_integer) {
+			int s = dw / g_guest_w;
+			if (dh / g_guest_h < s) s = dh / g_guest_h;
+			if (s < 1) s = 1;
+			rw = g_guest_w * s;
+			rh = g_guest_h * s;
+		}
+		else if ((double)dw / (double)dh > a) { rh = dh; rw = (int)(dh * a); }
 		else { rw = dw; rh = (int)(dw / a); }
 		rx = (dw - rw) / 2;
 		ry = (dh - rh) / 2;
@@ -512,7 +524,7 @@ int vk_video_present(const void *pixels, int pitch, int x, int y, int w, int h) 
 	bl.dstOffsets[1] = { rx + rw, ry + rh, 1 };
 	vkCmdBlitImage(g_cmd, g_src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					g_images[present_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-					1, &bl, g_scale > 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+					1, &bl, g_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 
 	/* Transition the swapchain image to presentable. */
 	barrier(g_cmd, g_images[present_idx], VK_ACCESS_TRANSFER_WRITE_BIT,
