@@ -1,4 +1,4 @@
-# macemu2
+# MacEmu
 
 Basilisk II 68k Macintosh emulator with a Vulkan/OpenGL blit-scaling renderer,
 plus a GTK4 preferences editor written in Rust.
