@@ -246,14 +246,6 @@ if(ENABLE_VULKAN)
     endif()
 endif()
 
-# Platform-specific backends that only compile on their own OS. They are
-# built when the host matches, so a cross/other-OS build still includes them.
-if(CMAKE_SYSTEM_NAME STREQUAL "BeOS" OR BEOS)
-    list(APPEND VIDEO_SRCS BeOS/video_beos.cpp)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "AmigaOS" OR AMIGA)
-    list(APPEND VIDEO_SRCS AmigaOS/video_amiga.cpp)
-endif()
-
 # SDL3 audio source files (files in src/SDL/ directory)
 set(SDL3_AUDIO_SRCS
     SDL/audio_sdl.cpp
