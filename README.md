@@ -13,20 +13,36 @@ plus a GTK4 preferences editor written in Rust.
 - `roms/` — Mac ROM image for testing.
 - `tests/smoke.sh` — boot test that checks the emulator stays up and draws.
 
-## Requirements
+## Dependencies
 
-Linux x86-64 (the bundled `libshaderc_shared.so.1` is x86-64 Linux):
+The bundled `shaderc` headers and `libshaderc_shared.so.1` in
+`BasiliskII/src/shaderc/` are Linux x86-64 binaries, so no separate shaderc
+install is required to build the Vulkan backend.
 
-- CMake >= 3.20, a C++17 compiler, pkg-config
-- SDL3 development files
-- Vulkan loader + headers (`libvulkan-dev`), OpenGL development files
-- Optional: `libslirp` >= 4.1 development files for `ether slirp` networking
-  (CMake detects it with pkg-config; without it the emulator builds without
-  user-mode networking)
-- For the GTK4 preferences editor: Rust/Cargo and GTK4 >= 4.10
+**Fedora 45:**
 
-`shaderc` headers and library are bundled in `BasiliskII/src/shaderc/`, so no
-separate shaderc install is needed to build the Vulkan backend.
+```sh
+# Emulator + user-mode networking
+sudo dnf install cmake gcc-c++ SDL3-devel vulkan-loader-devel \
+                mesa-libGL-devel libslirp-devel
+# Boot smoke test (xvfb-run + ImageMagick)
+sudo dnf install xorg-x11-server-Xvfb ImageMagick
+# Optional GTK4 preferences editor
+sudo dnf install cargo gtk4-devel
+```
+
+**Debian/Ubuntu (equivalent):**
+
+```sh
+sudo apt install cmake g++ libsdl3-dev libvulkan-dev libgl-dev libslirp-dev \
+                 xvfb imagemagick cargo libgtk-4-dev
+```
+
+`libslirp-devel` / `libslirp-dev` is required for `ether slirp` networking.
+Without it CMake warns `libslirp not found: building without 'ether slirp'
+networking` and builds the emulator without user-mode networking. If you add
+it after a previous configure, remove the build directory and configure again
+so pkg-config is rechecked.
 
 ## Building the emulator
 
@@ -36,8 +52,7 @@ cmake --build BasiliskII/build -j"$(nproc)"
 # binary: BasiliskII/build/bin/basilisk2
 ```
 
-For SDL3 (or other libraries) in a non-standard prefix, add
-`-DCMAKE_PREFIX_PATH=/path/to/prefix`.
+For libraries in a non-standard prefix, add `-DCMAKE_PREFIX_PATH=/path/to/prefix`.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -68,6 +83,8 @@ ramsize 33554432
 modelid 14
 cpu 4
 fpu true
+ether slirp
+nocdrom true
 screen win/640/480
 window_scale 2
 vulkan_backend true
@@ -92,11 +109,19 @@ that `gl_backend` overrides `vulkan_backend` in the preferences file, so set
 
 ## Testing
 
+`tests/smoke.sh` boots the emulator under `xvfb-run`, waits 15 seconds, and
+checks that the process is alive and the screen is not black. It needs
+`xvfb-run` (from `xorg-x11-server-Xvfb`) and ImageMagick (`import`, `convert`).
+Any disk image passed to it is copied, never modified.
+
 ```sh
-tests/smoke.sh BasiliskII/build/bin/basilisk2 roms/*.ROM [boot-disk.img]
+tests/smoke.sh BasiliskII/build/bin/basilisk2 \
+  "roms/1991-10 - 420DBFF3 - Quadra 700&900 & PB140&170.ROM" \
+  /path/to/boot-disk.img
 ```
 
-Needs `xvfb-run` and ImageMagick. A supplied disk image is copied, never modified.
+If you are on a graphical desktop without Xvfb, you can instead run the binary
+directly with `--vulkan` and check its log for `Vulkan device: ...`.
 
 ## Notes
 
