@@ -62,20 +62,6 @@ void vk_video_set_size(int guest_w, int guest_h, int win_w, int win_h);
 int vk_video_present(const void *pixels, int pitch, int x, int y, int w, int h);
 
 /*
- *  vk_video_set_filter
- *    Set the blit filter: 0 = nearest, 1 = linear.  Default is nearest;
- *    the SDL layer picks linear for fractional window scales.
- */
-void vk_video_set_filter(int linear);
-
-/*
- *  vk_video_set_integer_scale
- *    When 1, the guest frame is scaled by an integer factor only (letterbox
- *    bars instead of fractional stretch).  Default 0 (aspect-fit).
- */
-void vk_video_set_integer_scale(int on);
-
-/*
  *  vk_video_shutdown
  *    Destroy all Vulkan resources.
  */

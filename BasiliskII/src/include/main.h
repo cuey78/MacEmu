@@ -44,7 +44,8 @@ extern void ExitAll(void);
 
 // Platform-specific functions
 extern void FlushCodeCache(void *start, uint32 size);	// Code was patched, flush caches if neccessary
-extern void QuitEmulator(void);							// Quit emulator
+extern void QuitEmulator(void);
+extern void RestartEmulator(void);		// Cold boot (on-screen menu)							// Quit emulator
 extern void ErrorAlert(const char *text);				// Display error alert
 extern void ErrorAlert(int string_id);
 extern void WarningAlert(const char *text);				// Display warning alert

@@ -19,6 +19,9 @@
  */
 
 #include "sysdeps.h"
+#include "sony.h"
+#include <string>
+#include <vector>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -385,16 +388,24 @@ static void usage(const char *prg_name)
 		"  --rominfo\n    dump ROM information\n"
 		"  --switch SWITCH_PATH\n    vde_switch address\n"
 		"  --audiodev DEVICE\n    audio device (PipeWire/ALSA/Pulse, default=system default)\n"
-		"  --gl\n    use OpenGL render backend\n"
-		"  --vulkan\n    use Vulkan render backend\n", prg_name
+		"  --gl\n    use OpenGL + FSR 1 render backend\n"
+		"  --vulkan\n    use Vulkan + FSR 1 render backend\n", prg_name
 	);
 	LoadPrefs(NULL); // read the prefs file so PrefsPrintUsage() will print the correct default values
 	PrefsPrintUsage();
 	exit(0);
 }
 
+// Command line as started, for RestartEmulator()
+static std::vector<char *> saved_argv;
+static bool restart_requested = false;
+
 int main(int argc, char **argv)
 {
+	for (int i = 0; i < argc; i++)
+		saved_argv.push_back(strdup(argv[i]));
+	saved_argv.push_back(NULL);
+
 #if defined(ENABLE_GTK) && !defined(GDK_WINDOWING_QUARTZ) && !defined(GDK_WINDOWING_WAYLAND)
 	XInitThreads();
 #endif
@@ -995,7 +1006,30 @@ void QuitEmulator(void)
 			rpc_method_wait_for_reply(gui_connection, RPC_TYPE_INVALID);
 	}
 
+	// Hard reset: everything is shut down, now start over
+	if (restart_requested) {
+		SDL_Quit();
+		fflush(NULL);
+		execv("/proc/self/exe", &saved_argv[0]);
+		perror("Cannot restart");
+		exit(1);
+	}
+
 	exit(0);
+}
+
+// Cold boot, keeping the floppy disks in their drives
+void RestartEmulator(void)
+{
+	for (int i = 0; i < 2; i++) {
+		char var[16];
+		snprintf(var, sizeof(var), "B2_FLOPPY%d", i);
+		std::string path;
+		SonyGetDrive(i, path);
+		setenv(var, path.c_str(), 1);
+	}
+	restart_requested = true;
+	QuitEmulator();
 }
 
 

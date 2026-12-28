@@ -42,4 +42,10 @@ extern int16 SonyPrime(uint32 pb, uint32 dce);
 extern int16 SonyControl(uint32 pb, uint32 dce);
 extern int16 SonyStatus(uint32 pb, uint32 dce);
 
+// Runtime disk changes. Call from the emulation thread only.
+#include <string>
+extern bool SonyGetDrive(int index, std::string &path);		// True if a disk is in the drive
+extern const char *SonyInsert(int index, const char *path);	// NULL, or why it failed
+extern void SonyForceEject(int index);
+
 #endif

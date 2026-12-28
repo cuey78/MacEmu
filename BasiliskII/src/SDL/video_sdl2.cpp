@@ -62,6 +62,7 @@
 #include "video.h"
 #include "video_defs.h"
 #include "video_blit.h"
+#include "overlay.h"
 #include "vm_alloc.h"
 #include "video_gl.h"
 #ifdef ENABLE_VULKAN
@@ -142,6 +143,7 @@ static bool ctrl_down = false;						// Flag: Ctrl key pressed
 static bool opt_down = false;						// Flag: Opt key pressed
 static bool cmd_down = false;						// Flag: Cmd key pressed
 static bool quit_full_screen = false;				// Flag: DGA close requested from redraw thread
+static bool toggle_overlay = false;				// Flag: show or hide the menu
 static bool emerg_quit = false;						// Flag: Ctrl-Esc pressed, emergency quit requested from MacOS thread
 static bool emul_suspended = false;					// Flag: Emulator suspended
 
@@ -191,6 +193,7 @@ static void (*video_refresh)(void);
 // Prototypes
 static int redraw_func(void *arg);
 static int present_sdl_video();
+static void run_overlay(void);
 static bool SDLCALL on_sdl_event_generated(void *userdata, SDL_Event * event);
 static bool is_fullscreen(SDL_Window *);
 
@@ -773,22 +776,6 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 	use_vk_backend = 0;
 #endif
 
-	/* Scaling options, independent of window size (review item E): the
-	 * filter and the integer-scaling mode are configured, not derived from
-	 * the window/guest ratio. video_filter: 0 = nearest, 1 = linear. */
-	int lin = (PrefsFindInt32("video_filter") != 0) ? 1 : 0;
-	int integ = PrefsFindBool("video_integer_scale") ? 1 : 0;
-	if (use_gl_backend) {
-		gl_video_set_filter(lin);
-		gl_video_set_integer_scale(integ);
-	}
-#ifdef ENABLE_VULKAN
-	else if (use_vk_backend) {
-		vk_video_set_filter(lin);
-		vk_video_set_integer_scale(integ);
-	}
-#endif
-
 	if (!sdl_window) {
 		if (use_gl_backend)
 			window_flags |= SDL_WINDOW_OPENGL;
@@ -1015,11 +1002,19 @@ static int present_sdl_video()
 	}
 	UNLOCK_PALETTE; // passed potential deadlock, can unlock palette
 
+	// The menu is drawn on a copy, so it never ends up in host_surface
+	SDL_Surface *frame = OverlayCompose(host_surface);
+	if (frame != host_surface) {
+		sdl_update_video_rect.x = sdl_update_video_rect.y = 0;
+		sdl_update_video_rect.w = frame->w;
+		sdl_update_video_rect.h = frame->h;
+	}
+
 	// OpenGL blit-scaling path: upload the dirty rect and blit to the window
 	// framebuffer.  Skips the SDL_Renderer texture.
 	if (use_gl_backend && gl_video_available()) {
 		gl_video_set_size(guest_surface->w, guest_surface->h, win_w, win_h);
-		gl_video_present(host_surface->pixels, host_surface->pitch,
+		gl_video_present(frame->pixels, frame->pitch,
 						 sdl_update_video_rect.x, sdl_update_video_rect.y,
 						 sdl_update_video_rect.w, sdl_update_video_rect.h);
 		sdl_update_video_rect.x = 0;
@@ -1035,7 +1030,7 @@ static int present_sdl_video()
 	if (use_vk_backend && vk_video_available()) {
 		vk_video_set_size(guest_surface->w, guest_surface->h, win_w, win_h);
 		// Always pass the 32bpp host surface: the guest surface can be 8 or 16bpp
-		vk_video_present(host_surface->pixels, host_surface->pitch,
+		vk_video_present(frame->pixels, frame->pitch,
 					 sdl_update_video_rect.x, sdl_update_video_rect.y,
 					 sdl_update_video_rect.w, sdl_update_video_rect.h);
 		sdl_update_video_rect.x = 0;
@@ -1048,11 +1043,11 @@ static int present_sdl_video()
 #endif
 
 	// Update the host OS' texture
-	void * srcPixels = (void *)((uint8_t *)host_surface->pixels +
-															sdl_update_video_rect.y * host_surface->pitch +
+	void * srcPixels = (void *)((uint8_t *)frame->pixels +
+															sdl_update_video_rect.y * frame->pitch +
 															sdl_update_video_rect.x * SDL_GetPixelFormatDetails(host_surface->format)->bytes_per_pixel);
 
-	if (!SDL_UpdateTexture(sdl_texture, &sdl_update_video_rect, srcPixels, host_surface->pitch)) {
+	if (!SDL_UpdateTexture(sdl_texture, &sdl_update_video_rect, srcPixels, frame->pitch)) {
 		SDL_UnlockMutex(sdl_update_video_mutex);
 		return -1;
 	}
@@ -1883,6 +1878,8 @@ void VideoInterrupt(void)
 	if (toggle_fullscreen)
 		do_toggle_fullscreen();
 
+	run_overlay();
+
 	present_sdl_video();
 
 	// Temporarily give up frame buffer lock (this is the point where
@@ -2102,7 +2099,7 @@ static int kc_decode(SDL_KeyboardEvent const & ev, bool key_down)
 	case SDL_SCANCODE_C: return 0x08;
 	case SDL_SCANCODE_D: return 0x02;
 	case SDL_SCANCODE_E: return 0x0e;
-	case SDL_SCANCODE_F: return 0x03;
+	case SDL_SCANCODE_F: if (is_hotkey_down(ev)) {if (!key_down) toggle_overlay = true; return CODE_HOTKEY;} else return 0x03;
 	case SDL_SCANCODE_G: return 0x05;
 	case SDL_SCANCODE_H: return 0x04;
 	case SDL_SCANCODE_I: return 0x22;
@@ -2323,6 +2320,35 @@ static bool SDLCALL on_sdl_event_generated(void *userdata, SDL_Event * event)
 }
 
 
+static bool hardware_cursor_in_use(void)
+{
+	return PrefsFindBool("hardcursor");
+}
+
+// Show, hide and update the menu, and carry out what was chosen in it
+static void run_overlay(void)
+{
+	if (toggle_overlay) {
+		toggle_overlay = false;
+		if (!OverlayVisible() && mouse_grabbed)
+			drv->ungrab_mouse();
+		OverlayShow(!OverlayVisible(), sdl_window, hardware_cursor_in_use());
+	}
+	if (OverlayPoll() && guest_surface)
+		update_sdl_video(guest_surface, 0, 0, guest_surface->w, guest_surface->h);
+
+	switch (OverlayTakeAction()) {
+	case OVERLAY_POWER_OFF:
+		QuitEmulator();
+		break;
+	case OVERLAY_HARD_RESET:
+		RestartEmulator();
+		break;
+	default:
+		break;
+	}
+}
+
 // Convert window coordinates to Mac screen coordinates
 static void window_to_guest(float x, float y, int &gx, int &gy)
 {
@@ -2355,6 +2381,23 @@ static void handle_events(void)
 		for (int i = 0; i < n_events; i++) {
 			SDL_Event & event = events[i];
 			
+			// The menu takes the events that are meant for it
+			if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+					event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_DROP_FILE ||
+					event.type == SDL_EVENT_KEY_DOWN) {
+				float x = 0, y = 0;
+				if (event.type == SDL_EVENT_MOUSE_MOTION)
+					x = event.motion.x, y = event.motion.y;
+				else if (event.type == SDL_EVENT_DROP_FILE)
+					x = event.drop.x, y = event.drop.y;
+				else if (event.type != SDL_EVENT_KEY_DOWN)
+					x = event.button.x, y = event.button.y;
+				int gx, gy;
+				window_to_guest(x, y, gx, gy);
+				if (OverlayEvent(event, gx, gy, hardware_cursor_in_use()))
+					continue;
+			}
+
 			switch (event.type) {
 
 			// Mouse button

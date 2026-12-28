@@ -30,6 +30,9 @@
 
 #include "sysdeps.h"
 
+#include <string>
+#include <sys/stat.h>
+
 #include <string.h>
 #include <vector>
 
@@ -50,7 +53,7 @@ using std::vector;
 
 
 // Check for inserted disks by polling?
-#ifdef AMIGA
+#if defined(AMIGA) || defined(UNIX)
 #define DISK_INSERT_CHECK 1
 #else
 #define DISK_INSERT_CHECK 0
@@ -116,10 +119,20 @@ struct sony_drive_info {
 	bool to_be_mounted;	// Flag: drive must be mounted in accRun
 	bool read_only;		// Flag: force write protection
 	uint32 status;		// Mac address of drive status record
+	std::string path;	// Name of the file or device behind fh
 };
+
+// There are always at least this many drives, so disks can be inserted later
+static const int MIN_DRIVES = 2;
 
 // List of drives handled by this driver
 typedef vector<sony_drive_info> drive_vec;
+
+#ifdef UNIX
+// Paths of images present when the Sony driver was opened, so that
+// SonyGetDrive() can report them before the Mac has mounted them.
+static vector<std::string> startup_paths;
+#endif
 static drive_vec drives;
 
 // Icon addresses (Mac address space, set by PatchROM())
@@ -165,8 +178,27 @@ void SonyInit(void)
 			str++;
 		}
 		void *fh = Sys_open(str, read_only);
-		if (fh)
+		if (fh) {
 			drives.push_back(sony_drive_info(fh, SysIsReadOnly(fh)));
+			drives.back().path = str;
+		}
+	}
+
+	while (drives.size() < MIN_DRIVES)
+		drives.push_back(sony_drive_info());
+
+	// After a hard reset, disks stay in their drives ("" = was empty)
+	for (int i = 0; i < MIN_DRIVES; i++) {
+		char var[16];
+		snprintf(var, sizeof(var), "B2_FLOPPY%d", i);
+		const char *path = getenv(var);
+		if (!path)
+			continue;
+		Sys_close(drives[i].fh);
+		drives[i].fh = *path ? Sys_open(path, false) : NULL;
+		drives[i].path = drives[i].fh ? path : "";
+		drives[i].read_only = drives[i].fh && SysIsReadOnly(drives[i].fh);
+		unsetenv(var);
 	}
 }
 
@@ -181,6 +213,88 @@ void SonyExit(void)
 	for (info = drives.begin(); info != end; ++info)
 		info->close_fh();
 	drives.clear();
+}
+
+
+/*
+ *  Runtime disk changes (used by the on-screen menu)
+ */
+
+bool SonyGetDrive(int index, std::string &path)
+{
+	path.clear();
+	if (index < 0 || index >= (int)drives.size())
+		return false;
+	const sony_drive_info &info = drives[index];
+	if (info.status && ReadMacInt8(info.status + dsDiskInPlace)) {
+		path = info.path;
+		return true;
+	}
+#ifdef UNIX
+	// Before the Mac mounts the disk (or when it is never mounted),
+	// report the image the drive was started with.
+	if (info.fh && index < (int)startup_paths.size() &&
+		startup_paths[index] == info.path) {
+		path = info.path;
+		return true;
+	}
+#endif
+	return false;
+}
+
+const char *SonyInsert(int index, const char *path)
+{
+	std::string current;
+	if (index < 0 || index >= (int)drives.size() || !drives[index].status)
+		return "Mac is still starting";
+	if (SonyGetDrive(index, current))
+		return "Eject the disk first";
+
+	// Floppy images only
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return "Cannot read that file";
+	if (st.st_size < 100 * 1024 || st.st_size > 3 * 1024 * 1024)
+		return "Not a floppy image";
+
+	// The same file must not be open twice
+	for (int i = 0; i < (int)drives.size(); i++)
+		if (SonyGetDrive(i, current) && current == path)
+			return "Already in a drive";
+	const char *disk;
+	for (int i = 0; (disk = PrefsFindString("disk", i)) != NULL; i++)
+		if (strcmp(disk[0] == '*' ? disk + 1 : disk, path) == 0)
+			return "In use as a hard disk";
+
+	void *fh = Sys_open(path, false);
+	if (!fh)
+		return "Cannot open that file";
+	sony_drive_info &info = drives[index];
+	Sys_close(info.fh);
+	info.fh = fh;
+	info.path = path;
+	if (acc_run_called)
+		SonyMountVolume(fh);
+	else {
+		WriteMacInt8(info.status + dsDiskInPlace, 1);
+		WriteMacInt8(info.status + dsWriteProt, info.read_only ? 0xff : 0);
+		info.to_be_mounted = true;	// Mount when the driver is ready
+	}
+	return NULL;
+}
+
+// Remove a disk without asking the Mac. Unsaved Mac data is lost.
+void SonyForceEject(int index)
+{
+	std::string current;
+	if (!SonyGetDrive(index, current))
+		return;
+	sony_drive_info &info = drives[index];
+	info.to_be_mounted = false;
+	WriteMacInt8(info.status + dsDiskInPlace, 0);
+	Sys_close(info.fh);
+	info.fh = NULL;
+	info.path.clear();
 }
 
 
@@ -283,7 +397,7 @@ int16 SonyOpen(uint32 pb, uint32 dce)
 		info->num = FindFreeDriveNumber(1);
 		info->to_be_mounted = false;
 
-		if (info->fh) {
+		{
 
 			// Allocate drive status record
 			M68kRegisters r;
@@ -311,6 +425,12 @@ int16 SonyOpen(uint32 pb, uint32 dce)
 				D(bug(" disk inserted, flagging for mount\n"));
 				info->to_be_mounted = true;
 			}
+#ifdef UNIX
+			// Host floppy images don't disappear: remember them so the
+			// on-screen menu can show which drive holds which file.
+			if (info->path.size())
+				startup_paths.push_back(info->path);
+#endif
 
 			// Add drive to drive queue
 			D(bug(" adding drive %d\n", info->num));
@@ -429,6 +549,12 @@ int16 SonyControl(uint32 pb, uint32 dce)
 			if (ReadMacInt8(info->status + dsDiskInPlace) > 0) {
 				SysEject(info->fh);
 				WriteMacInt8(info->status + dsDiskInPlace, 0);
+				if (info->path.compare(0, 5, "/dev/") != 0) {
+					// Disk image: the drive is now empty
+					Sys_close(info->fh);
+					info->fh = NULL;
+					info->path.clear();
+				}
 			}
 			break;
 

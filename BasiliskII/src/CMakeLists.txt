@@ -168,6 +168,7 @@ set(UNIX_SRCS
     Unix/main_unix.cpp
     Unix/sys_unix.cpp
     SDL/clip_sdl.cpp
+    SDL/overlay.cpp
     Unix/ether_unix.cpp
     Unix/serial_unix.cpp
     Unix/timer_unix.cpp
@@ -231,9 +232,11 @@ endif()
 set(VULKAN_ENABLED OFF)
 if(ENABLE_VULKAN)
     find_library(SHADERC_LIBRARY NAMES shaderc_shared shaderc
-                 HINTS ${CMAKE_CURRENT_SOURCE_DIR}/shaderc/lib)
+                 HINTS ${CMAKE_CURRENT_SOURCE_DIR}/shaderc/lib
+                       ${CMAKE_CURRENT_SOURCE_DIR}/../../../BasiliskII/src/shaderc/lib)
     find_path(SHADERC_INCLUDE_DIR shaderc/shaderc.hpp
-              HINTS ${CMAKE_CURRENT_SOURCE_DIR}/shaderc/include)
+              HINTS ${CMAKE_CURRENT_SOURCE_DIR}/shaderc/include
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../../../BasiliskII/src/shaderc/include)
     if(SHADERC_LIBRARY AND SHADERC_INCLUDE_DIR)
         set(VULKAN_ENABLED ON)
         list(APPEND VIDEO_SRCS SDL/video_vk.cpp)
