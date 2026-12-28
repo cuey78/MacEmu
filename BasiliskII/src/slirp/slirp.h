@@ -277,6 +277,10 @@ void if_start(struct ttys *);
  long gethostid(void);
 #endif
 
+void *slirp_malloc32(size_t);
+void *slirp_realloc32(void *, size_t);
+void slirp_free32(void *);
+
 void lprint(const char *, ...);
 
 extern int do_echo;

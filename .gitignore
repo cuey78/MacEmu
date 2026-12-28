@@ -1,6 +1,12 @@
 # Build artifacts
+BasiliskII/build/
 BasiliskII/src/build/
 basilisk2-prefs/target/
+
+# Local disk images and backups
+disks/
+hdd.img
+*.orig
 
 # Editor/OS cruft
 *.swp

@@ -47,7 +47,7 @@ extern void update_sdl_video(SDL_Surface *screen, int numrects, SDL_Rect *rects)
 #define VIDEO_DRV_DGA_INIT		driver_base *drv
 #define VIDEO_DRV_LOCK_PIXELS	/* nothing */
 #define VIDEO_DRV_UNLOCK_PIXELS	/* nothing */
-#define VIDEO_DRV_DEPTH			(drv->s->format->BitsPerPixel)
+#define VIDEO_DRV_DEPTH			(SDL_BITSPERPIXEL(drv->s->format))
 #define VIDEO_DRV_WIDTH			(drv->s->w)
 #define VIDEO_DRV_HEIGHT		(drv->s->h)
 #define VIDEO_DRV_ROW_BYTES		(drv->s->pitch)

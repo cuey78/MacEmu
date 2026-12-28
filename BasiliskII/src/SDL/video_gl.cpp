@@ -80,6 +80,7 @@ int gl_video_init(void *sdl_window)
 	}
 	SDL_GL_MakeCurrent(gl_window, gl_context);
 	SDL_GL_SetSwapInterval(1);
+	printf("GL renderer: %s\n", (const char *)glGetString(GL_RENDERER));
 
 	glGenTextures(1, &tex);
 	glBindTexture(GL_TEXTURE_2D, tex);

@@ -560,7 +560,13 @@ int main(int argc, char **argv)
 	sdl_flags |= SDL_INIT_VIDEO;
 #endif
 	assert(sdl_flags != 0);
-	if (SDL_Init(sdl_flags) == -1) {
+#ifdef __linux__
+	// SDL3 picks X11 (XWayland) over Wayland when the compositor lacks
+	// fifo-v1. Prefer native Wayland, keeping X11 as the fallback. A
+	// SDL_VIDEO_DRIVER environment variable still overrides this.
+	SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+#endif
+	if (!SDL_Init(sdl_flags)) {
 		char str[256];
 		sprintf(str, "Could not initialize SDL: %s.\n", SDL_GetError());
 		ErrorAlert(str);

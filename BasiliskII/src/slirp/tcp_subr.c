@@ -189,7 +189,7 @@ struct tcpcb *tcp_newtcpcb(struct socket *so)
 {
 	register struct tcpcb *tp;
 	
-	tp = (struct tcpcb *)malloc(sizeof(*tp));
+	tp = (struct tcpcb *)slirp_malloc32(sizeof(*tp));
 	if (tp == NULL)
 		return ((struct tcpcb *)0);
 	
@@ -280,7 +280,7 @@ struct tcpcb *tcp_close(register struct tcpcb *tp)
  *		(void) m_free(dtom(tp->t_template));
  */
 /*	free(tp, M_PCB);  */
-	free(tp);
+	slirp_free32(tp);
 	so->so_tcpcb = 0;
 	soisfdisconnected(so);
 	/* clobber input socket cache if we're closing the cached connection */

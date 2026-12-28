@@ -43,7 +43,7 @@
 
 int ip_defttl;
 struct ipstat ipstat;
-struct ipq ipq;
+struct ipq *ipq_head;	/* below 4GB, see slirp_malloc32() */
 
 /*
  * IP initialization: fill in IP protocol switch table.
@@ -52,7 +52,9 @@ struct ipq ipq;
 void
 ip_init()
 {
-	ipq.next = ipq.prev = (ipqp_32)&ipq;
+	if (ipq_head == NULL)
+		ipq_head = (struct ipq *)slirp_malloc32(sizeof(*ipq_head));
+	ipq_head->next = ipq_head->prev = (ipqp_32)(uintptr_t)ipq_head;
 	ip_id = tt.tv_sec & 0xffff;
 	udp_init();
 	tcp_init();
@@ -158,7 +160,7 @@ ip_input(struct mbuf *m)
 		 * Look for queue of fragments
 		 * of this datagram.
 		 */
-		for (fp = (struct ipq *) ipq.next; fp != &ipq;
+		for (fp = (struct ipq *) ipq_head->next; fp != ipq_head;
 		     fp = (struct ipq *) fp->next)
 		  if (ip->ip_id == fp->ipq_id &&
 		      ip->ip_src.s_addr == fp->ipq_src.s_addr &&
@@ -258,7 +260,7 @@ ip_reass(register struct ipasfrag *ip, register struct ipq *fp)
 	  struct mbuf *t;
 	  if ((t = m_get()) == NULL) goto dropfrag;
 	  fp = mtod(t, struct ipq *);
-	  insque_32(fp, &ipq);
+	  insque_32(fp, ipq_head);
 	  fp->ipq_ttl = IPFRAGTTL;
 	  fp->ipq_p = ip->ip_p;
 	  fp->ipq_id = ip->ip_id;
@@ -439,11 +441,11 @@ ip_slowtimo()
 	
 	DEBUG_CALL("ip_slowtimo");
 	
-	fp = (struct ipq *) ipq.next;
+	fp = (struct ipq *) ipq_head->next;
 	if (fp == 0)
 	   return;
 
-	while (fp != &ipq) {
+	while (fp != ipq_head) {
 		--fp->ipq_ttl;
 		fp = (struct ipq *) fp->next;
 		if (((struct ipq *)(fp->prev))->ipq_ttl == 0) {

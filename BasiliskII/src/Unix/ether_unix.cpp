@@ -65,8 +65,8 @@
 #endif
 
 #ifdef HAVE_SLIRP
-#include "libslirp.h"
-#include "ctl.h"
+#include <arpa/inet.h>
+#include "net_slirp.h"
 #endif
 
 #ifdef HAVE_LIBVDEPLUG
@@ -118,10 +118,6 @@ static bool udp_tunnel;						// Flag: UDP tunnelling active, fd is the socket de
 static int net_if_type = -1;				// Ethernet device type
 static char *net_if_name = NULL;			// TUN/TAP device name
 static const char *net_if_script = NULL;	// Network config script
-static pthread_t slirp_thread;				// Slirp reception thread
-static bool slirp_thread_active = false;	// Flag: Slirp reception threadinstalled
-static int slirp_output_fd = -1;			// fd of slirp output pipe
-static int slirp_input_fds[2] = { -1, -1 };	// fds of slirp input pipe
 #ifdef HAVE_LIBVDEPLUG
 static VDECONN *vde_conn;
 #endif
@@ -132,7 +128,6 @@ static map<uint16, uint32> net_protocols;
 
 // Prototypes
 static void *receive_func(void *arg);
-static void *slirp_receive_func(void *arg);
 static int16 ether_do_add_multicast(uint8 *addr);
 static int16 ether_do_del_multicast(uint8 *addr);
 static int16 ether_do_write(uint32 arg);
@@ -160,12 +155,9 @@ static bool start_thread(void)
 	}
 
 #ifdef HAVE_SLIRP
-	if (net_if_type == NET_IF_SLIRP) {
-		slirp_thread_active = (pthread_create(&slirp_thread, NULL, slirp_receive_func, NULL) == 0);
-		if (!slirp_thread_active) {
-			printf("WARNING: Cannot start slirp reception thread\n");
-			return false;
-		}
+	if (net_if_type == NET_IF_SLIRP && !net_slirp_start()) {
+		printf("WARNING: Cannot start slirp thread\n");
+		return false;
 	}
 #endif
 
@@ -179,15 +171,6 @@ static bool start_thread(void)
 
 static void stop_thread(void)
 {
-#ifdef HAVE_SLIRP
-	if (slirp_thread_active) {
-#ifdef HAVE_PTHREAD_CANCEL
-		pthread_cancel(slirp_thread);
-#endif
-		pthread_join(slirp_thread, NULL);
-		slirp_thread_active = false;
-	}
-#endif
 
 	if (thread_active) {
 #ifdef HAVE_PTHREAD_CANCEL
@@ -286,22 +269,11 @@ bool ether_init(void)
 #ifdef HAVE_SLIRP
 	// Initialize slirp library
 	if (net_if_type == NET_IF_SLIRP) {
-		if (slirp_init() < 0) {
-			sprintf(str, "%s", GetString(STR_SLIRP_NO_DNS_FOUND_WARN));
-			WarningAlert(str);
+		fd = net_slirp_init();
+		if (fd < 0) {
+			WarningAlert("Could not start user-mode networking");
 			return false;
 		}
-
-		// Open slirp output pipe
-		int fds[2];
-		if (pipe(fds) < 0)
-			return false;
-		fd = fds[0];
-		slirp_output_fd = fds[1];
-
-		// Open slirp input pipe
-		if (pipe(slirp_input_fds) < 0)
-			return false;
 
 		// Set up port redirects
 		slirp_add_redirs();
@@ -462,18 +434,9 @@ open_error:
 		close(fd);
 		fd = -1;
 	}
-	if (slirp_input_fds[0] >= 0) {
-		close(slirp_input_fds[0]);
-		slirp_input_fds[0] = -1;
-	}
-	if (slirp_input_fds[1] >= 0) {
-		close(slirp_input_fds[1]);
-		slirp_input_fds[1] = -1;
-	}
-	if (slirp_output_fd >= 0) {
-		close(slirp_output_fd);
-		slirp_output_fd = -1;
-	}
+#ifdef HAVE_SLIRP
+	net_slirp_exit();
+#endif
 	return false;
 }
 
@@ -499,15 +462,9 @@ void ether_exit(void)
 	if (fd > 0)
 		close(fd);
 
-	// Close slirp input buffer
-	if (slirp_input_fds[0] >= 0)
-		close(slirp_input_fds[0]);
-	if (slirp_input_fds[1] >= 0)
-		close(slirp_input_fds[1]);
-
-	// Close slirp output buffer
-	if (slirp_output_fd > 0)
-		close(slirp_output_fd);
+#ifdef HAVE_SLIRP
+	net_slirp_exit();
+#endif
 
 #ifdef HAVE_LIBVDEPLUG
 	// Close vde_connection
@@ -806,9 +763,7 @@ static int16 ether_do_write(uint32 arg)
 	// Transmit packet
 #ifdef HAVE_SLIRP
 	if (net_if_type == NET_IF_SLIRP) {
-		const int slirp_input_fd = slirp_input_fds[1];
-		write(slirp_input_fd, &len, sizeof(len));
-		write(slirp_input_fd, packet, len);
+		net_slirp_send(packet, len);
 		return noErr;
 	} else
 #endif
@@ -860,79 +815,6 @@ void ether_stop_udp_thread(void)
 	stop_thread();
 	fd = -1;
 }
-
-
-/*
- *  SLIRP output buffer glue
- */
-
-#ifdef HAVE_SLIRP
-int slirp_can_output(void)
-{
-	return 1;
-}
-
-void slirp_output(const uint8 *packet, int len)
-{
-	write(slirp_output_fd, packet, len);
-}
-
-void *slirp_receive_func(void *arg)
-{
-	const int slirp_input_fd = slirp_input_fds[0];
-
-	for (;;) {
-		// Wait for packets to arrive
-		fd_set rfds, wfds, xfds;
-		int nfds;
-		struct timeval tv;
-
-		// ... in the input queue
-		FD_ZERO(&rfds);
-		FD_SET(slirp_input_fd, &rfds);
-		tv.tv_sec = 0;
-		tv.tv_usec = 0;
-		if (select(slirp_input_fd + 1, &rfds, NULL, NULL, &tv) > 0) {
-			int len;
-			read(slirp_input_fd, &len, sizeof(len));
-			uint8 packet[1516];
-			assert(len <= sizeof(packet));
-			read(slirp_input_fd, packet, len);
-			slirp_input(packet, len);
-		}
-
-		// ... in the output queue
-		nfds = -1;
-		FD_ZERO(&rfds);
-		FD_ZERO(&wfds);
-		FD_ZERO(&xfds);
-		int timeout = slirp_select_fill(&nfds, &rfds, &wfds, &xfds);
-#if ! USE_SLIRP_TIMEOUT
-		timeout = 10000;
-#endif
-		tv.tv_sec = 0;
-		tv.tv_usec = timeout;
-		if (select(nfds + 1, &rfds, &wfds, &xfds, &tv) >= 0)
-			slirp_select_poll(&rfds, &wfds, &xfds);
-
-#ifdef HAVE_PTHREAD_TESTCANCEL
-		// Explicit cancellation point if select() was not covered
-		// This seems to be the case on MacOS X 10.2
-		pthread_testcancel();
-#endif
-	}
-	return NULL;
-}
-#else
-int slirp_can_output(void)
-{
-	return 0;
-}
-
-void slirp_output(const uint8 *packet, int len)
-{
-}
-#endif
 
 
 /*
@@ -1045,6 +927,7 @@ void ether_do_interrupt(void)
 	}
 }
 
+#ifdef HAVE_SLIRP
 // Helper function for port forwarding
 static int get_str_sep(char *buf, int buf_size, const char **pp, int sep)
 {
@@ -1114,7 +997,7 @@ static int slirp_add_redir(const char *redir_str)
 	// 0.0.0.0 doesn't seem to work, so default to a client address
 	// if none is specified
 	if (buf[0] == '\0' ?
-			!inet_aton(CTL_LOCAL, &guest_addr) :
+			!inet_aton(NET_SLIRP_GUEST_ADDR, &guest_addr) :
 			!inet_aton(buf, &guest_addr)) {
 		goto fail_syntax;
 	}
@@ -1124,7 +1007,7 @@ static int slirp_add_redir(const char *redir_str)
 		goto fail_syntax;
 	}
 
-	if (slirp_redir(is_udp, host_port, guest_addr, guest_port) < 0) {
+	if (!net_slirp_redir(is_udp, host_port, guest_addr, guest_port)) {
 		sprintf(str, "could not set up host forwarding rule '%s'", redir_str);
 		WarningAlert(str);
 		return -1;
@@ -1136,3 +1019,4 @@ static int slirp_add_redir(const char *redir_str)
 	WarningAlert(str);
 	return -1;
 }
+#endif

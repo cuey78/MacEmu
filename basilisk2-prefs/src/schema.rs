@@ -41,37 +41,68 @@ pub enum Widget {
     RedirList,
 }
 
-/// Model ID choices (MacDesc from rom_patches.cpp; 0 = automatic).
+/// Model ID choices. `modelid` is the Gestalt ID minus 6; names and IDs come
+/// from MacDesc in `BasiliskII/src/rom_patches.cpp`.
 pub fn model_choices() -> Vec<(String, i64)> {
-    let mut v = vec![("Automatic".to_string(), 0i64)];
-    let names = [
-        "Macintosh Classic", "Macintosh Plus", "Macintosh SE", "Macintosh II",
-        "Macintosh IIx", "Macintosh IIcx", "Macintosh SE/30", "Macintosh IIci",
-        "Macintosh Portable", "Macintosh IIfx", "Macintosh Classic II",
-        "Macintosh IIvi", "Macintosh LC", "Macintosh IIvx", "Macintosh LC II",
-        "Macintosh LC III", "Macintosh Quadra 700", "Macintosh Quadra 900",
-        "Macintosh Quadra 950", "Macintosh Centris 650", "Macintosh Quadra 600",
-        "Macintosh Quadra 650", "Macintosh Centris 610", "Macintosh Quadra 800",
-        "Macintosh Quadra 610", "Mac TV",
-    ];
-    for (i, n) in names.iter().enumerate() {
-        v.push((n.to_string(), (i + 1) as i64));
-    }
-    // FPU-less variants (ids 27..52 in MacDesc order) and FPU variants
-    // (83..111) follow the same table; include the useful ones.
-    v.push(("Macintosh Classic (no FPU)".into(), 27));
-    v.push(("Macintosh Plus (no FPU)".into(), 28));
-    v.push(("Macintosh SE (no FPU)".into(), 29));
-    v.push(("Macintosh SE/30 (no FPU)".into(), 34));
-    v.push(("Macintosh IIci (no FPU)".into(), 35));
-    v.push(("Macintosh Quadra 700 (no FPU)".into(), 44));
-    v.push(("Mac TV".into(), 53));
-    v.push(("Macintosh Classic (FPU)".into(), 83));
-    v.push(("Macintosh SE/30 (FPU)".into(), 89));
-    v.push(("Macintosh IIci (FPU)".into(), 90));
-    v.push(("Macintosh Quadra 840AV".into(), 112));
-    v.push(("Macintosh Quadra 660AV".into(), 113));
-    v
+    [
+        ("Mac II", 0),
+        ("Mac IIx", 1),
+        ("Mac IIcx", 2),
+        ("Mac SE/030", 3),
+        ("Mac Portable", 4),
+        ("Mac IIci", 5),
+        ("Mac IIfx", 7),
+        ("Mac Classic", 11),
+        ("Mac IIsi", 12),
+        ("Mac LC", 13),
+        ("Quadra 900", 14),
+        ("PowerBook 170", 15),
+        ("Quadra 700", 16),
+        ("Classic II", 17),
+        ("PowerBook 100", 18),
+        ("PowerBook 140", 19),
+        ("Quadra 950", 20),
+        ("Mac LCIII/Performa 450", 21),
+        ("PowerBook Duo 210", 23),
+        ("Centris 650", 24),
+        ("PowerBook Duo 230", 26),
+        ("PowerBook 180", 27),
+        ("PowerBook 160", 28),
+        ("Quadra 800", 29),
+        ("Quadra 650", 30),
+        ("Mac LCII", 31),
+        ("PowerBook Duo 250", 32),
+        ("Mac IIvi", 38),
+        ("Mac IIvm/Performa 600", 39),
+        ("Mac IIvx", 42),
+        ("Color Classic/Performa 250", 43),
+        ("PowerBook 165c", 44),
+        ("Centris 610", 46),
+        ("Quadra 610", 47),
+        ("PowerBook 145", 48),
+        ("Mac LC520", 50),
+        ("Quadra/Centris 660AV", 54),
+        ("Performa 46x", 56),
+        ("PowerBook 180c", 65),
+        ("PowerBook 520/520c/540/540c", 66),
+        ("PowerBook Duo 270c", 71),
+        ("Quadra 840AV", 72),
+        ("Performa 550", 74),
+        ("PowerBook 165", 78),
+        ("PowerBook 190", 79),
+        ("Mac TV", 82),
+        ("Mac LC475/Performa 47x", 83),
+        ("Mac LC575", 86),
+        ("Quadra 605", 88),
+        ("Quadra 630", 92),
+        ("Mac LC580", 93),
+        ("PowerBook Duo 280", 96),
+        ("PowerBook Duo 280c", 97),
+        ("PowerBook 150", 109),
+    ]
+    .iter()
+    .map(|&(n, id)| (n.to_string(), id))
+    .collect()
 }
 
 pub fn cpu_choices() -> Vec<(String, i64)> {

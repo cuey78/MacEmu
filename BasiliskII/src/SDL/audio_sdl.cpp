@@ -30,7 +30,7 @@
 
 // SDL3 compatibility helpers
 #define SDL_MIX_MAXVOLUME 128
-static SDL_AudioDeviceID audio_device = 0;
+static SDL_Semaphore *audio_irq_done_sem = NULL;	// Signalled by AudioInterrupt()
 static SDL_AudioStream *audio_stream = NULL;
 
 #define DEBUG 0
@@ -71,6 +71,8 @@ static void set_audio_status_format(void)
 	AudioStatus.channels = audio_channel_counts[audio_channel_count_index];
 }
 
+static void SDLCALL stream_callback(void *, SDL_AudioStream *stream, int additional_amount, int);
+
 // Init SDL audio system
 static bool open_sdl_audio(void)
 {
@@ -95,38 +97,19 @@ static bool open_sdl_audio(void)
 	audio_spec.freq = audio_sample_rates[audio_sample_rate_index] >> 16;
 	audio_spec.format = (audio_sample_sizes[audio_sample_size_index] == 8) ? SDL_AUDIO_U8 : SDL_AUDIO_S16BE;
 	audio_spec.channels = audio_channel_counts[audio_channel_count_index];
+	silence_byte = SDL_GetSilenceValueForFormat(audio_spec.format);
 
-	// Open the audio device, forcing the desired format
-	if (audio_device_name) {
-		audio_device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &audio_spec);
-		if (audio_device == 0) {
-			fprintf(stderr, "WARNING: Cannot open audio device '%s': %s\n", audio_device_name, SDL_GetError());
-			return false;
-		}
-	} else {
-		audio_device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &audio_spec);
-		if (audio_device == 0) {
-			fprintf(stderr, "WARNING: Cannot open audio: %s\n", SDL_GetError());
-			return false;
-		}
-	}
+	// Sound buffer size = 4096 frames
+	audio_frames_per_block = 4096;
+	audio_mix_buf = (uint8*)malloc(4096 * audio_spec.channels * SDL_AUDIO_BYTESIZE(audio_spec.format));
 
-	// Create audio stream for feeding data
-	audio_stream = SDL_CreateAudioStream(&audio_spec, &audio_spec);
+	// SDL pulls data through stream_callback()
+	audio_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+		&audio_spec, stream_callback, NULL);
 	if (!audio_stream) {
-		fprintf(stderr, "WARNING: Cannot create audio stream: %s\n", SDL_GetError());
-		SDL_CloseAudioDevice(audio_device);
-		audio_device = 0;
-		return false;
-	}
-
-	// Bind stream to device
-	if (!SDL_BindAudioStream(audio_device, audio_stream)) {
-		fprintf(stderr, "WARNING: Cannot bind audio stream: %s\n", SDL_GetError());
-		SDL_DestroyAudioStream(audio_stream);
-		audio_stream = NULL;
-		SDL_CloseAudioDevice(audio_device);
-		audio_device = 0;
+		fprintf(stderr, "WARNING: Cannot open audio: %s\n", SDL_GetError());
+		free(audio_mix_buf);
+		audio_mix_buf = NULL;
 		return false;
 	}
 
@@ -137,12 +120,8 @@ static bool open_sdl_audio(void)
 
 	const char *driver_name = SDL_GetCurrentAudioDriver();
 	printf("Using SDL/%s audio output\n", driver_name ? driver_name : "");
-	silence_byte = 0;
-	SDL_PauseAudioDevice(audio_device);
-
-	// Sound buffer size = 4096 frames
-	audio_frames_per_block = 4096;
-	audio_mix_buf = (uint8*)malloc(4096 * audio_spec.channels * SDL_AUDIO_BYTESIZE(audio_spec.format));
+	// Streams opened this way start paused
+	SDL_ResumeAudioStreamDevice(audio_stream);
 	return true;
 }
 
@@ -183,10 +162,12 @@ void AudioInit(void)
 		return;
 
 	// Initialize SDL audio subsystem (lazy, avoids PulseAudio crash during SDL_Init)
-	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == -1) {
+	if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
 		fprintf(stderr, "Could not initialize SDL audio: %s\n", SDL_GetError());
 		return;
 	}
+
+	audio_irq_done_sem = SDL_CreateSemaphore(0);
 
 	// Open and initialize audio device
 	open_audio();
@@ -200,14 +181,10 @@ void AudioInit(void)
 static void close_audio(void)
 {
 	// Close audio device
+	// Destroying the stream also closes its device
 	if (audio_stream) {
-		SDL_UnbindAudioStream(audio_stream);
 		SDL_DestroyAudioStream(audio_stream);
 		audio_stream = NULL;
-	}
-	if (audio_device) {
-		SDL_CloseAudioDevice(audio_device);
-		audio_device = 0;
 	}
 	free(audio_mix_buf);
 	audio_mix_buf = NULL;
@@ -218,6 +195,10 @@ void AudioExit(void)
 {
 	// Close audio device
 	close_audio();
+	if (audio_irq_done_sem) {
+		SDL_DestroySemaphore(audio_irq_done_sem);
+		audio_irq_done_sem = NULL;
+	}
 }
 
 
@@ -240,34 +221,42 @@ void audio_exit_stream()
 
 
 /*
- *  Streaming function
- *
- *  SDL3 uses SDL_AudioStream: we feed data via SDL_PutAudioStreamData
- *  instead of a callback. This function is called from AudioInterrupt.
+ *  Streaming function, runs on SDL's audio thread. For each block it asks the
+ *  emulated Mac for data (audio interrupt), waits, then queues the result.
  */
 
-static void feed_audio_stream(void)
+static void SDLCALL stream_callback(void *, SDL_AudioStream *stream, int additional_amount, int)
 {
-	if (!audio_stream || !audio_open)
-		return;
+	const int frame_size = (AudioStatus.sample_size >> 3) * AudioStatus.channels;
+	const int max_size = 4096 * frame_size;
 
-	if (AudioStatus.num_sources) {
-		// Get size of audio data
+	while (additional_amount > 0 && AudioStatus.num_sources) {
+
+		// Discard a late signal from a previous timeout, then request data.
+		// The timeout avoids deadlock if the Mac can't take the interrupt.
+		while (SDL_TryWaitSemaphore(audio_irq_done_sem)) ;
+		SetInterruptFlag(INTFLAG_AUDIO);
+		TriggerInterrupt();
+		if (!SDL_WaitSemaphoreTimeout(audio_irq_done_sem, 100))
+			return;
+
 		uint32 apple_stream_info = ReadMacInt32(audio_data + adatStreamInfo);
-		if (apple_stream_info && !audio_mute) {
-			int work_size = ReadMacInt32(apple_stream_info + scd_sampleCount) * (AudioStatus.sample_size >> 3) * AudioStatus.channels;
-			D(bug("stream: work_size %d\n", work_size));
-			int max_size = 4096 * AudioStatus.channels * (AudioStatus.sample_size >> 3);
-			if (work_size > max_size)
-				work_size = max_size;
-			if (work_size == 0)
-				return;
+		if (!apple_stream_info)
+			return;
+		int work_size = ReadMacInt32(apple_stream_info + scd_sampleCount) * frame_size;
+		D(bug("stream: work_size %d\n", work_size));
+		if (work_size > max_size)
+			work_size = max_size;
+		if (work_size <= 0)
+			return;
 
-			// Copy data to mix buffer and feed to stream
+		if (audio_mute)
+			memset(audio_mix_buf, silence_byte, work_size);
+		else
 			Mac2Host_memcpy(audio_mix_buf, ReadMacInt32(apple_stream_info + scd_buffer), work_size);
-			SDL_PutAudioStreamData(audio_stream, audio_mix_buf, work_size);
-			D(bug("stream: data fed\n"));
-		}
+		SDL_SetAudioStreamGain(stream, (float)audio_volume / SDL_MIX_MAXVOLUME);
+		SDL_PutAudioStreamData(stream, audio_mix_buf, work_size);
+		additional_amount -= work_size;
 	}
 }
 
@@ -290,8 +279,8 @@ void AudioInterrupt(void)
 	} else
 		WriteMacInt32(audio_data + adatStreamInfo, 0);
 
-	// Feed audio data to stream
-	feed_audio_stream();
+	// Let stream_callback() continue
+	SDL_SignalSemaphore(audio_irq_done_sem);
 	D(bug("AudioInterrupt done\n"));
 }
 

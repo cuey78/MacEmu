@@ -56,6 +56,7 @@ static VkFormat           g_format       = VK_FORMAT_UNDEFINED;
 static VkExtent2D         g_extent       = {0, 0};
 static uint32_t           g_frame_count  = 0;
 static VkSemaphore        g_acquired     = VK_NULL_HANDLE;
+static std::vector<VkSemaphore> g_rendered;   /* one per swapchain image */
 static VkFence            g_fence        = VK_NULL_HANDLE;
 static VkCommandPool      g_cmd_pool     = VK_NULL_HANDLE;
 static VkCommandBuffer    g_cmd          = VK_NULL_HANDLE;
@@ -251,6 +252,12 @@ static bool create_swapchain() {
 	vkGetSwapchainImagesKHR(g_device, g_swapchain, &g_frame_count, nullptr);
 	g_images.resize(g_frame_count);
 	vkGetSwapchainImagesKHR(g_device, g_swapchain, &g_frame_count, g_images.data());
+	for (VkSemaphore sem : g_rendered) vkDestroySemaphore(g_device, sem, nullptr);
+	g_rendered.assign(g_frame_count, VK_NULL_HANDLE);
+	VkSemaphoreCreateInfo sem_info = {};
+	sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	for (VkSemaphore &sem : g_rendered)
+		vk_check(vkCreateSemaphore(g_device, &sem_info, nullptr, &sem), "vkCreateSemaphore");
 	g_swap_dirty = false;
 	return true;
 }
@@ -294,7 +301,34 @@ int vk_video_init(void *sdl_window) {
 		fprintf(stderr, "Vulkan: no physical devices\n");
 		return 0;
 	}
-	g_phys = devs[0];
+	/* Prefer real GPUs over software rasterizers, among those that can present */
+	int best = -1;
+	for (VkPhysicalDevice d : devs) {
+		VkPhysicalDeviceProperties props;
+		vkGetPhysicalDeviceProperties(d, &props);
+		uint32_t n = 0;
+		vkGetPhysicalDeviceQueueFamilyProperties(d, &n, nullptr);
+		std::vector<VkQueueFamilyProperties> q(n);
+		vkGetPhysicalDeviceQueueFamilyProperties(d, &n, q.data());
+		bool usable = false;
+		for (uint32_t i = 0; i < n; i++) {
+			VkBool32 present = VK_FALSE;
+			vkGetPhysicalDeviceSurfaceSupportKHR(d, i, g_surface, &present);
+			if (present && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) usable = true;
+		}
+		int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 :
+		            props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 :
+		            props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 : 1;
+		if (usable && score > best) { best = score; g_phys = d; }
+	}
+	if (best < 0) {
+		fprintf(stderr, "Vulkan: no device can present to this window\n");
+		return 0;
+	}
+	VkPhysicalDeviceProperties chosen;
+	vkGetPhysicalDeviceProperties(g_phys, &chosen);
+	fprintf(stderr, "Vulkan device: %s%s\n", chosen.deviceName,
+	        best == 0 ? " (SOFTWARE rendering)" : "");
 
 	/* --- queue family (present-capable graphics) ------------------------ */
 	uint32_t fam_count = 0;
@@ -496,13 +530,13 @@ int vk_video_present(const void *pixels, int pitch, int x, int y, int w, int h) 
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &g_cmd;
 	si.signalSemaphoreCount = 1;
-	si.pSignalSemaphores = &g_acquired;   /* reuse: fine for one frame in flight */
+	si.pSignalSemaphores = &g_rendered[present_idx];
 	vk_check(vkQueueSubmit(g_queue, 1, &si, g_fence), "vkQueueSubmit");
 
 	VkPresentInfoKHR pi = {};
 	pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
 	pi.waitSemaphoreCount = 1;
-	pi.pWaitSemaphores = &g_acquired;
+	pi.pWaitSemaphores = &g_rendered[present_idx];
 	pi.swapchainCount = 1;
 	pi.pSwapchains = &g_swapchain;
 	pi.pImageIndices = &present_idx;
@@ -534,6 +568,8 @@ void vk_video_shutdown(void) {
 		g_src_mem = VK_NULL_HANDLE;
 	}
 	vkDestroySemaphore(g_device, g_acquired, nullptr);
+	for (VkSemaphore sem : g_rendered) vkDestroySemaphore(g_device, sem, nullptr);
+	g_rendered.clear();
 	vkDestroyFence(g_device, g_fence, nullptr);
 	vkDestroyCommandPool(g_device, g_cmd_pool, nullptr);
 	vkDestroySwapchainKHR(g_device, g_swapchain, nullptr);

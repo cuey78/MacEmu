@@ -228,15 +228,29 @@ extern void SysMountFirstFloppy(void);
  *  Framebuffer allocation routines
  */
 
+// The frame buffer must stay at the same address across video mode switches,
+// because the Mac may keep using the old base address. So reserve it once.
+// (Untouched pages of the reservation cost no memory.)
+static const uint32 FRAMEBUFFER_RESERVE = 64 * 1024 * 1024;
+static void *framebuffer = VM_MAP_FAILED;
+
 static void *vm_acquire_framebuffer(uint32 size)
 {
-	void *fb = vm_acquire(size, VM_MAP_DEFAULT | VM_MAP_32BIT);
-	return fb;
+	if (size > FRAMEBUFFER_RESERVE)
+		return VM_MAP_FAILED;
+	if (framebuffer == VM_MAP_FAILED)
+		framebuffer = vm_acquire(FRAMEBUFFER_RESERVE, VM_MAP_DEFAULT | VM_MAP_32BIT);
+	else {
+		// VOSF may have left pages write-protected
+		vm_protect(framebuffer, FRAMEBUFFER_RESERVE, VM_PAGE_READ | VM_PAGE_WRITE);
+		memset(framebuffer, 0, size);
+	}
+	return framebuffer;
 }
 
-static inline void vm_release_framebuffer(void *fb, uint32 size)
+static inline void vm_release_framebuffer(void *, uint32)
 {
-	vm_release(fb, size);
+	// Kept for the next mode
 }
 
 static inline int get_customized_color_depth(int default_depth)
@@ -485,11 +499,15 @@ static void add_mode(int type, int width, int height, int resolution_id, int byt
 static void set_mac_frame_buffer(SDL_monitor_desc &monitor, int depth, bool native_byte_order)
 {
 #if !REAL_ADDRESSING && !DIRECT_ADDRESSING
+	// Match the guest surface formats made in init_sdl_video(),
+	// whatever the depth of the host display is
 	int layout = FLAYOUT_DIRECT;
+#ifndef WORDS_BIGENDIAN
 	if (depth == VIDEO_DEPTH_16BIT)
-		layout = (screen_depth == 15) ? FLAYOUT_HOST_555 : FLAYOUT_HOST_565;
+		layout = FLAYOUT_HOST_555;		// XRGB1555
 	else if (depth == VIDEO_DEPTH_32BIT)
-		layout = (screen_depth == 24) ? FLAYOUT_HOST_888 : FLAYOUT_DIRECT;
+		layout = FLAYOUT_HOST_888;		// XRGB8888
+#endif
 	if (native_byte_order)
 		MacFrameLayout = layout;
 	else
@@ -712,8 +730,8 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 	const int window_flags_to_monitor = SDL_WINDOW_FULLSCREEN;
 	
 	if (flags & SDL_WINDOW_FULLSCREEN) {
-		SDL_DisplayMode desktop_mode;
-		if (SDL_GetDesktopDisplayMode(0) == NULL) {
+		const SDL_DisplayMode *desktop_mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+		if (desktop_mode == NULL) {
 			shutdown_sdl_video();
 			return NULL;
 		}
@@ -722,8 +740,8 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 #else
 		window_flags |= SDL_WINDOW_FULLSCREEN;
 #endif
-		window_width = desktop_mode.w;
-		window_height = desktop_mode.h;
+		window_width = desktop_mode->w;
+		window_height = desktop_mode->h;
 	}
 	
 	if (sdl_window) {
@@ -745,46 +763,44 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 	// transitions involving fullscreen to or from windowed-mode.
 	window_flags |= SDL_WINDOW_RESIZABLE;
 */
-	// Read render backend preference before window creation so the
-	// SDL_WINDOW_OPENGL flag is set when the GL backend is enabled.
-	// Vulkan is the default backend; OpenGL is the secondary fallback.
-	use_vk_backend = PrefsFindBool("vulkan_backend") ? 1 : 1;
+	// Read render backend preference before window creation, because the
+	// window flags depend on it. gl_backend overrides vulkan_backend; if
+	// neither is usable, SDL_Renderer is the fallback.
 	use_gl_backend = PrefsFindBool("gl_backend") ? 1 : 0;
-	if (use_vk_backend)
-		use_gl_backend = 0;
+#ifdef ENABLE_VULKAN
+	use_vk_backend = (!use_gl_backend && PrefsFindBool("vulkan_backend")) ? 1 : 0;
+#else
+	use_vk_backend = 0;
+#endif
 
 	if (!sdl_window) {
 		if (use_gl_backend)
 			window_flags |= SDL_WINDOW_OPENGL;
+		else if (use_vk_backend)
+			window_flags |= SDL_WINDOW_VULKAN;
 		sdl_window = SDL_CreateWindow(
 					"Basilisk II",
 					window_width,
 					window_height,
 					window_flags);
+		if (!sdl_window && use_vk_backend) {
+			use_vk_backend = 0;
+			sdl_window = SDL_CreateWindow("Basilisk II", window_width, window_height,
+				window_flags & ~SDL_WINDOW_VULKAN);
+		}
 		if (!sdl_window) {
 			shutdown_sdl_video();
 			return NULL;
 		}
-		printf("DEBUG: window created %dx%d flags=%x shown=%d id=%llu\n",
-			window_width, window_height,
-			(unsigned)SDL_GetWindowFlags(sdl_window),
-			(int)SDL_ShowWindow(sdl_window),
-			(unsigned long long)SDL_GetWindowID(sdl_window));
+		SDL_ShowWindow(sdl_window);
 		SDL_SetWindowPosition(sdl_window, 0, 0);
 		SDL_PumpEvents();
-		{
-			int wx, wy; SDL_GetWindowPosition(sdl_window, &wx, &wy);
-			printf("DEBUG: window pos=%d,%d\n", wx, wy);
-		}
 	}
 	if (flags & SDL_WINDOW_FULLSCREEN) SDL_SetWindowMouseGrab(sdl_window, true);
 
 	// Track window size for the GL/VK backend. Use drawable pixel size for GL
 	// so HiDPI/Wayland scaling renders at the real framebuffer resolution.
-	if (use_gl_backend)
-		SDL_GetWindowSizeInPixels(sdl_window, &win_w, &win_h);
-	else
-		SDL_GetWindowSize(sdl_window, &win_w, &win_h);
+	SDL_GetWindowSizeInPixels(sdl_window, &win_w, &win_h);
 
 	// Some SDL events (regarding some native-window events), need processing
 	// as they are generated.  SDL2 has a facility, SDL_AddEventWatch(), which
@@ -795,29 +811,6 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 	}
 
 	// Backend prefs already read above, before window creation.
-
-	if (!sdl_renderer && !use_gl_backend) {
-		const char *render_driver = PrefsFindString("sdlrender");
-		if (render_driver) {
-			SDL_SetHint(SDL_HINT_RENDER_DRIVER, render_driver);
-		}
-		else {
-#ifdef WIN32
-			SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
-#else
-			SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
-#endif
-		}
-		sdl_renderer = SDL_CreateRenderer(sdl_window, NULL);
-		if (!sdl_renderer) {
-			shutdown_sdl_video();
-			return NULL;
-		}
-		sdl_renderer_thread_id = SDL_GetCurrentThreadID();
-
-		printf("Using SDL_Renderer driver: %s\n", SDL_GetRendererName(sdl_renderer) ? SDL_GetRendererName(sdl_renderer) : "(null)");
-		SDL_ShowWindow(sdl_window);
-	}
 
 	// Initialise the OpenGL blit-scaling backend if selected.  Falls back to
 	// the SDL_Renderer path if GL is unavailable.
@@ -852,6 +845,33 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 	}
 #endif
 
+	if (!sdl_renderer && !gl_video_available()
+#ifdef ENABLE_VULKAN
+			&& !vk_video_available()
+#endif
+			) {
+		const char *render_driver = PrefsFindString("sdlrender");
+		if (render_driver) {
+			SDL_SetHint(SDL_HINT_RENDER_DRIVER, render_driver);
+		}
+		else {
+#ifdef WIN32
+			SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
+#else
+			SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
+#endif
+		}
+		sdl_renderer = SDL_CreateRenderer(sdl_window, NULL);
+		if (!sdl_renderer) {
+			shutdown_sdl_video();
+			return NULL;
+		}
+		sdl_renderer_thread_id = SDL_GetCurrentThreadID();
+
+		printf("Using SDL_Renderer driver: %s\n", SDL_GetRendererName(sdl_renderer) ? SDL_GetRendererName(sdl_renderer) : "(null)");
+		SDL_ShowWindow(sdl_window);
+	}
+
 	if (!sdl_update_video_mutex) {
 		sdl_update_video_mutex = SDL_CreateMutex();
 	}
@@ -876,11 +896,10 @@ static SDL_Surface * init_sdl_video(int width, int height, int bpp, Uint32 flags
 		guest_surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_INDEX8);
 		break;
 	case 16:
-		guest_surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_RGB565);
+		guest_surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_XRGB1555);	// Mac 15-bit layout
 		break;
 	case 32:
-		guest_surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_ARGB8888);
-		host_surface = guest_surface;
+		guest_surface = SDL_CreateSurface(width, height, SDL_PIXELFORMAT_XRGB8888);	// Mac leaves alpha 0
 		break;
 	default:
 		printf("WARNING: An unsupported bpp of %d was used\n", bpp);
@@ -935,7 +954,11 @@ static int present_sdl_video()
 {
 	if (SDL_RectEmpty(&sdl_update_video_rect)) return 0;
 	
-	if ((!sdl_renderer || !sdl_texture) && !gl_video_available()) {
+	bool have_backend = (sdl_renderer && sdl_texture) || gl_video_available();
+#ifdef ENABLE_VULKAN
+	have_backend = have_backend || vk_video_available();
+#endif
+	if (!have_backend) {
 		printf("WARNING: A video mode does not appear to have been set.\n");
 		return -1;
 	}
@@ -953,8 +976,10 @@ static int present_sdl_video()
 	// cleared.  Not doing so can, if and when letterboxing is applied (whereby
 	// colored bars are drawn on the screen's sides to help with aspect-ratio
 	// correction), the colored bars can be an unknown color.
-	SDL_SetRenderDrawColor(sdl_renderer, 0, 0, 0, 0);	// Use black
-	SDL_RenderClear(sdl_renderer);						// Clear the display
+	if (sdl_renderer) {
+		SDL_SetRenderDrawColor(sdl_renderer, 0, 0, 0, 0);	// Use black
+		SDL_RenderClear(sdl_renderer);						// Clear the display
+	}
 	
 	// We're about to work with sdl_update_video_rect, so stop other threads from
 	// modifying it!
@@ -966,8 +991,7 @@ static int present_sdl_video()
 			guest_surface != NULL)
 	{
 		SDL_Rect destRect = sdl_update_video_rect;
-		int result = SDL_BlitSurface(guest_surface, &sdl_update_video_rect, host_surface, &destRect);
-		if (result != 0) {
+		if (!SDL_BlitSurface(guest_surface, &sdl_update_video_rect, host_surface, &destRect)) {
 			SDL_UnlockMutex(sdl_update_video_mutex);
 			UNLOCK_PALETTE;
 			return -1;
@@ -994,14 +1018,10 @@ static int present_sdl_video()
 	// Vulkan blit-scaling path.
 	if (use_vk_backend && vk_video_available()) {
 		vk_video_set_size(guest_surface->w, guest_surface->h, win_w, win_h);
-		if (sdl_update_video_rect.x == 0 && sdl_update_video_rect.y == 0 &&
-				sdl_update_video_rect.w == guest_surface->w && sdl_update_video_rect.h == guest_surface->h) {
-			vk_video_present(guest_surface->pixels, guest_surface->pitch, 0, 0, guest_surface->w, guest_surface->h);
-		} else {
-			vk_video_present(host_surface->pixels, host_surface->pitch,
-						 sdl_update_video_rect.x, sdl_update_video_rect.y,
-						 sdl_update_video_rect.w, sdl_update_video_rect.h);
-		}
+		// Always pass the 32bpp host surface: the guest surface can be 8 or 16bpp
+		vk_video_present(host_surface->pixels, host_surface->pitch,
+					 sdl_update_video_rect.x, sdl_update_video_rect.y,
+					 sdl_update_video_rect.w, sdl_update_video_rect.h);
 		sdl_update_video_rect.x = 0;
 		sdl_update_video_rect.y = 0;
 		sdl_update_video_rect.w = 0;
@@ -1016,14 +1036,7 @@ static int present_sdl_video()
 															sdl_update_video_rect.y * host_surface->pitch +
 															sdl_update_video_rect.x * SDL_GetPixelFormatDetails(host_surface->format)->bytes_per_pixel);
 
-	if (sdl_update_video_rect.w > 0 && sdl_update_video_rect.h > 0) {
-		printf("DEBUG: Updating texture rect (%d,%d,%dx%d) pitch=%d\n",
-			sdl_update_video_rect.x, sdl_update_video_rect.y,
-			sdl_update_video_rect.w, sdl_update_video_rect.h,
-			host_surface->pitch);
-	}
-
-	if (SDL_UpdateTexture(sdl_texture, &sdl_update_video_rect, srcPixels, host_surface->pitch) != 0) {
+	if (!SDL_UpdateTexture(sdl_texture, &sdl_update_video_rect, srcPixels, host_surface->pitch)) {
 		SDL_UnlockMutex(sdl_update_video_mutex);
 		return -1;
 	}
@@ -1148,7 +1161,7 @@ void driver_base::init()
 	}
 	if (!use_vosf) {
 		free(the_buffer_copy);
-		vm_release(the_buffer, the_buffer_size);
+		vm_release_framebuffer(the_buffer, the_buffer_size);
 		the_host_buffer = NULL;
 	}
 #endif
@@ -2251,10 +2264,10 @@ static bool SDLCALL on_sdl_event_generated(void *userdata, SDL_Event * event)
 	case SDL_EVENT_WINDOW_RESIZED: {
 		// Update drawable size for GL/VK upscaling.
 		if (sdl_window) {
-			if (use_gl_backend)
-				SDL_GetWindowSizeInPixels(sdl_window, &win_w, &win_h);
-			else
-				SDL_GetWindowSize(sdl_window, &win_w, &win_h);
+			SDL_GetWindowSizeInPixels(sdl_window, &win_w, &win_h);
+			// Repaint everything, even if the guest screen is static
+			if (guest_surface)
+				update_sdl_video(guest_surface, 0, 0, guest_surface->w, guest_surface->h);
 		}
 		// Handle changes of fullscreen.  This is done here, in
 		// on_sdl_event_generated() and not the main SDL_Event-processing
@@ -2293,6 +2306,28 @@ static bool SDLCALL on_sdl_event_generated(void *userdata, SDL_Event * event)
 	return true;
 }
 
+
+// Convert window coordinates to Mac screen coordinates
+static void window_to_guest(float x, float y, int &gx, int &gy)
+{
+	float fx = x, fy = y;
+	if (sdl_renderer) {
+		SDL_RenderCoordinatesFromWindow(sdl_renderer, x, y, &fx, &fy);
+	} else if (sdl_window && guest_surface) {
+		// GL and Vulkan aspect-fit the guest frame, centred
+		int ww = 0, wh = 0;
+		SDL_GetWindowSize(sdl_window, &ww, &wh);
+		if (ww > 0 && wh > 0) {
+			float k = std::min((float)ww / guest_surface->w, (float)wh / guest_surface->h);
+			fx = (x - (ww - guest_surface->w * k) / 2) / k;
+			fy = (y - (wh - guest_surface->h * k) / 2) / k;
+		}
+	}
+	const int max_x = guest_surface ? guest_surface->w - 1 : 0;
+	const int max_y = guest_surface ? guest_surface->h - 1 : 0;
+	gx = std::max(0, std::min((int)fx, max_x));
+	gy = std::max(0, std::min((int)fy, max_y));
+}
 
 static void handle_events(void)
 {
@@ -2333,7 +2368,9 @@ static void handle_events(void)
 				if (mouse_grabbed) {
 					drv->mouse_moved(event.motion.xrel, event.motion.yrel);
 				} else {
-					drv->mouse_moved(event.motion.x, event.motion.y);
+					int mx, my;
+					window_to_guest(event.motion.x, event.motion.y, mx, my);
+					drv->mouse_moved(mx, my);
 				}
 				break;
 
@@ -2520,8 +2557,6 @@ static void update_display_static(driver_base *drv)
 				// Blit to screen surface
 				int si = y1 * src_bytes_per_row + (x1 / pixels_per_byte);
 				int di = y1 * dst_bytes_per_row + x1;
-				static int ds_dump = 0;
-				if (ds_dump < 2) { ds_dump++; printf("DEBUG: upd_static 1bpp blit si=%d di=%d wide=%d high=%d s=%p pixels[0]=%02x\n", si, di, wide, high, (void*)drv->s, ((uint8*)drv->s->pixels)[0]); }
 				for (uint32 j = y1; j <= y2; j++) {
 					memcpy(the_buffer_copy + si, the_buffer + si, wide / pixels_per_byte);
 					Screen_blit((uint8 *)drv->s->pixels + di, the_buffer + si, wide / pixels_per_byte);
@@ -2613,13 +2648,6 @@ static void update_display_static_bbox(driver_base *drv)
 	if (drv->s->flags & SDL_SURFACE_LOCK_NEEDED)
 		SDL_LockSurface(drv->s);
 
-	static int bbox_dump = 0;
-	if (bbox_dump < 2) {
-		bbox_dump++;
-		printf("DEBUG: bbox blit drv->s=%p guest=%p s->pixels[0]=%08x the_buffer[0]=%08x\n",
-			(void*)drv->s, (void*)guest_surface,
-			*(uint32*)drv->s->pixels, *(uint32*)the_buffer);
-	}
 
 	// Update the surface from Mac screen
 	const uint32 bytes_per_row = VIDEO_MODE_ROW_BYTES;
@@ -2754,24 +2782,15 @@ static void video_refresh_window_vosf(void)
 
 static void video_refresh_window_static(void)
 {
-	static int top_dump = 0;
-	if (++top_dump % 60 == 1) printf("DEBUG: vrs called #%d, frame_skip=%u\n", top_dump, frame_skip);
 	// Ungrab mouse if requested
 	possibly_ungrab_mouse();
 
 	// Update display (static variant)
 	static uint32 tick_counter = 0;
 	tick_counter++;
-	if (top_dump <= 8) printf("DEBUG: vrs tick=%u fs=%u\n", tick_counter, frame_skip);
 	if (tick_counter >= frame_skip) {
 		tick_counter = 0;
 		const VIDEO_MODE &mode = drv->mode;
-		static int vr_dump = 0;
-		if (vr_dump < 3) {
-			vr_dump++;
-			printf("DEBUG: vrs inner depth=%d 8BIT=%d\n",
-				(int)VIDEO_MODE_DEPTH, (int)VIDEO_DEPTH_8BIT);
-		}
 		if ((int)VIDEO_MODE_DEPTH >= VIDEO_DEPTH_8BIT)
 			update_display_static_bbox(drv);
 		else
@@ -2839,7 +2858,6 @@ static int redraw_func(void *arg)
 	uint64 start = GetTicks_usec();
 	int64 ticks = 0;
 	uint64 next = GetTicks_usec() + VIDEO_REFRESH_DELAY;
-	printf("DEBUG: redraw_func started, video_refresh=%p\n", (void*)video_refresh);
 
 	while (!redraw_thread_cancel) {
 

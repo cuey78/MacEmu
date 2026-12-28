@@ -1,6 +1,12 @@
 #ifndef __SEMAPHORE_H
 #define __SEMAPHORE_H
 
+/* This header shadows the system one because Unix/ is on the include path.
+   Linux has real POSIX semaphores: use those, not the emulation. */
+#if defined(__linux__)
+#include_next <semaphore.h>
+#else
+
 #define SEM_VALUE_MAX 64
 
 #if defined(c_plusplus) || defined(__cplusplus)
@@ -40,5 +46,7 @@ int sem_getvalue(sem_t* sem, int* sval);
 #if defined(c_plusplus) || defined(__cplusplus)
 };
 #endif /* c_plusplus || __cplusplus */
+
+#endif /* __linux__ */
 
 #endif /* __SEMAPHORE_H */

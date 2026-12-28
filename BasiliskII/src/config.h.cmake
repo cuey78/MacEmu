@@ -138,7 +138,6 @@
 #define ENABLE_SDL3 1
 #define ENABLE_VOSF 1
 #define HAVE_PTHREADS 1
-#define HAVE_SLIRP 1
 #define USE_SDL 1
 #define USE_SDL_VIDEO 1
 #define USE_SDL_AUDIO 1

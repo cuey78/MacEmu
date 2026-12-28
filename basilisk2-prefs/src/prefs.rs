@@ -72,13 +72,15 @@ impl Prefs {
                 PrefsValue::Bool(true)
             } else if value == "false" {
                 PrefsValue::Bool(false)
-            } else if let Ok(i) = value.parse::<i64>() {
+            } else if let Some(i) = value.parse::<i64>().ok().filter(|i| i.to_string() == value) {
                 PrefsValue::Int(i)
             } else {
                 PrefsValue::Str(value.to_string())
             };
-            prefs.set(keyword, val);
+            // Push, don't set(): keys like "disk" and "redir" repeat.
+            prefs.entries.push((keyword.to_string(), val));
         }
+        prefs.reindex();
         prefs
     }
 
@@ -183,10 +185,23 @@ impl Prefs {
 /// Default prefs file location, matching the emulator's Unix behaviour.
 pub fn default_prefs_path() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
-        let p = Path::new(&home).join(".basilisk_ii_prefs");
-        if p.exists() {
-            return p;
-        }
+        return Path::new(&home).join(".basilisk_ii_prefs");
     }
     PathBuf::from(".basilisk_ii_prefs")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_keys_survive_a_round_trip() {
+        let path = std::env::temp_dir().join("b2prefs_roundtrip_test");
+        let text = "disk /a.img\ndisk /b.img\nredir tcp:1:2\nredir tcp:3:4\nramsize 8388608\nx 007\nfpu false\n";
+        fs::write(&path, text).unwrap();
+        let prefs = Prefs::load(&path);
+        assert_eq!(prefs.get_all("disk"), ["/a.img", "/b.img"]);
+        prefs.save(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        fs::remove_file(&path).unwrap();
+    }
 }

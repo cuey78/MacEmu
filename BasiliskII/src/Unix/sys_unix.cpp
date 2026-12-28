@@ -276,8 +276,8 @@ void SysAddFloppyPrefs(void)
 		struct dirent *floppy_dev;
 		while ((floppy_dev = readdir(fd_dir)) != NULL) {
 			if (strstr(floppy_dev->d_name, "u1440") != NULL) {
-				char fd_dev[20];
-				sprintf(fd_dev, "/dev/floppy/%s", floppy_dev->d_name);
+				char fd_dev[280];
+				snprintf(fd_dev, sizeof(fd_dev), "/dev/floppy/%s", floppy_dev->d_name);
 				PrefsAddString("floppy", fd_dev);
 			}
 		}
@@ -360,8 +360,8 @@ void SysAddCDROMPrefs(void)
 			struct dirent *cdrom_dev;
 			while ((cdrom_dev = readdir(cd_dir)) != NULL) {
 				if (strcmp(cdrom_dev->d_name, ".") != 0 && strcmp(cdrom_dev->d_name, "..") != 0) {
-					char cd_dev[20];
-					sprintf(cd_dev, "/dev/cdroms/%s", cdrom_dev->d_name);
+					char cd_dev[280];
+					snprintf(cd_dev, sizeof(cd_dev), "/dev/cdroms/%s", cdrom_dev->d_name);
 					PrefsAddString("cdrom", cd_dev);
 				}
 			}
@@ -504,9 +504,7 @@ static bool is_drive_mounted(const char *dev_name, char *mount_name)
 			// Parse line
 			if (strncmp(line, dev_name, strlen(dev_name)) == 0) {
 				mount_name[0] = 0;
-				char *dummy;
-				sscanf(line, "%as %s", &dummy, mount_name);
-				free(dummy);
+				sscanf(line, "%*s %255s", mount_name);
 				fclose(f);
 				return true;
 			}

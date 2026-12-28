@@ -20,6 +20,7 @@
 
 #include "sysdeps.h"
 #include "video.h"
+#include "main.h"	// TwentyFourBitAddressing
 #include "video_blit.h"
 
 #include <stdio.h>
@@ -599,11 +600,15 @@ bool Screen_blitter_init(VisualFormat const & visual_format, bool native_byte_or
 		}
 	}
 #else
-	if (use_sdl_video && 1 == mac_depth && 8 == visual_format.depth) {
-		// A special case for 24 bit ROM in SDL:
-		// SDL allows minimum 8 bit per pixel color mode.
-		// Transform 1 bit per pixel BW mode from guest OS frame into SDL surface.
-		Screen_blit = Blit_Expand_1_To_8_Color;
+	if (use_sdl_video && 8 == visual_format.depth && mac_depth < 8) {
+		// SDL surfaces are at least 8 bits per pixel, so expand 1/2/4-bit
+		// guest pixels to palette indices. 24-bit ROMs don't set up a 1-bit
+		// palette, so they use a black-to-white ramp instead.
+		switch (mac_depth) {
+		case 1: Screen_blit = TwentyFourBitAddressing ? Blit_Expand_1_To_8_Color : Blit_Expand_1_To_8; break;
+		case 2: Screen_blit = Blit_Expand_2_To_8; break;
+		default: Screen_blit = Blit_Expand_4_To_8; break;
+		}
 	} else {
 		// The UAE memory handlers will blit correctly
 		// --> no need for specialised blitters here

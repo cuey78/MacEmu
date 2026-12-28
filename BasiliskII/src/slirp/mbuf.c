@@ -59,7 +59,7 @@ struct mbuf *m_get()
 	DEBUG_CALL("m_get");
 	
 	if (m_freelist.m_next == &m_freelist) {
-		m = (struct mbuf *)malloc(msize);
+		m = (struct mbuf *)slirp_malloc32(msize);
 		if (m == NULL) goto end_error;
 		mbuf_alloced++;
 		if (mbuf_alloced > mbuf_thresh)
@@ -99,13 +99,13 @@ void m_free(struct mbuf *m)
 	
 	/* If it's M_EXT, free() it */
 	if (m->m_flags & M_EXT)
-	   free(m->m_ext);
+	   slirp_free32(m->m_ext);
 
 	/*
 	 * Either free() it or put it on the free list
 	 */
 	if (m->m_flags & M_DOFREE) {
-		free(m);
+		slirp_free32(m);
 		mbuf_alloced--;
 	} else if ((m->m_flags & M_FREELIST) == 0) {
 		insque(m,&m_freelist);
@@ -144,7 +144,7 @@ void m_inc(struct mbuf *m, u_int size)
 
         if (m->m_flags & M_EXT) {
          datasize = m->m_data - m->m_ext;
-	  m->m_ext = (char *)realloc(m->m_ext,size);
+	  m->m_ext = (char *)slirp_realloc32(m->m_ext,size);
 /*		if (m->m_ext == NULL)
  *			return (struct mbuf *)NULL;
  */		
@@ -152,7 +152,7 @@ void m_inc(struct mbuf *m, u_int size)
         } else {
 	  char *dat;
 	  datasize = m->m_data - m->m_dat;
-	  dat = (char *)malloc(size);
+	  dat = (char *)slirp_malloc32(size);
 /*		if (dat == NULL)
  *			return (struct mbuf *)NULL;
  */
@@ -228,3 +228,63 @@ struct mbuf *dtom(void *dat)
 	return (struct mbuf *)0;
 }
 
+
+/*
+ * slirp stores some pointers (mbufs, mbuf data, tcpcbs, the reassembly
+ * queue head) in 32-bit fields overlaid on packet headers. On 64-bit hosts
+ * those objects must therefore live below 4GB.
+ */
+#if SIZEOF_CHAR_P == 8 && defined(__linux__)
+#include <sys/mman.h>
+#include <stdint.h>
+
+#define LOW_HDR 16
+
+void *slirp_malloc32(size_t size)
+{
+	size_t len = size + LOW_HDR;
+	int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+	void *p;
+#ifdef MAP_32BIT
+	p = mmap(NULL, len, PROT_READ | PROT_WRITE, flags | MAP_32BIT, -1, 0);
+#else
+	static uintptr_t hint = 0x40000000;
+	int tries;
+	p = MAP_FAILED;
+	for (tries = 0; tries < 4096 && p == MAP_FAILED; tries++) {
+		void *q = mmap((void *)hint, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+		hint += (len + 0xffff) & ~(uintptr_t)0xffff;
+		if (hint >= 0xf0000000) hint = 0x40000000;
+		if (q == MAP_FAILED) break;
+		if ((uintptr_t)q + len <= 0xffffffffUL) p = q;
+		else munmap(q, len);
+	}
+#endif
+	if (p == MAP_FAILED) return NULL;
+	*(size_t *)p = len;
+	return (char *)p + LOW_HDR;
+}
+
+void slirp_free32(void *ptr)
+{
+	if (ptr) {
+		char *base = (char *)ptr - LOW_HDR;
+		munmap(base, *(size_t *)base);
+	}
+}
+
+void *slirp_realloc32(void *ptr, size_t size)
+{
+	void *n = slirp_malloc32(size);
+	if (n && ptr) {
+		size_t old = *(size_t *)((char *)ptr - LOW_HDR) - LOW_HDR;
+		memcpy(n, ptr, old < size ? old : size);
+		slirp_free32(ptr);
+	}
+	return n;
+}
+#else
+void *slirp_malloc32(size_t size) { return malloc(size); }
+void slirp_free32(void *ptr) { free(ptr); }
+void *slirp_realloc32(void *ptr, size_t size) { return realloc(ptr, size); }
+#endif

@@ -10,28 +10,52 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
-# Find SDL3 (use system library; custom headers still compatible)
-set(SDL3_DIR /home/cuey/local/lib/cmake/SDL3)
+# Find SDL3. For a non-standard install pass -DCMAKE_PREFIX_PATH=/path/to/prefix
 find_package(SDL3 REQUIRED)
+# The sources use #include <SDL.h>, so the SDL3/ header directory itself is needed
+find_path(SDL3_HEADER_DIR SDL.h PATH_SUFFIXES SDL3 REQUIRED)
+include_directories(${SDL3_HEADER_DIR})
 
-# Override SDL3 library to use system version (avoids heap corruption from custom build)
-if(TARGET SDL3::SDL3)
-    set_target_properties(SDL3::SDL3 PROPERTIES
-        IMPORTED_LOCATION "/usr/lib64/libSDL3.so.0.4.22"
-        IMPORTED_IMPLIB ""
-    )
+# Needs MAP_32BIT, so it is only on by default for x86-64
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    set(DIRECT_DEFAULT ON)
+else()
+    set(DIRECT_DEFAULT OFF)
 endif()
+option(ENABLE_DIRECT_ADDRESSING "Map Mac memory directly (much faster than memory banks)" ${DIRECT_DEFAULT})
+# Feature detection (what autoconf does for the Unix build). Without these the
+# sources silently skip things such as stopping threads at shutdown.
+include(CheckSymbolExists)
+set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+set(CMAKE_REQUIRED_LIBRARIES pthread)
+foreach(sym_header
+        pthread_cancel:pthread.h pthread_testcancel:pthread.h
+        pthread_cond_init:pthread.h pthread_mutexattr_setprotocol:pthread.h
+        pthread_mutexattr_settype:pthread.h pthread_mutexattr_setpshared:pthread.h
+        sem_init:semaphore.h clock_gettime:time.h timer_create:time.h
+        poll:poll.h inet_aton:arpa/inet.h strlcpy:string.h)
+    string(REPLACE ":" ";" pair ${sym_header})
+    list(GET pair 0 sym)
+    list(GET pair 1 header)
+    string(TOUPPER ${sym} upper)
+    check_symbol_exists(${sym} ${header} HAVE_${upper})
+    if(HAVE_${upper})
+        add_compile_definitions(HAVE_${upper}=1)
+    endif()
+endforeach()
+unset(CMAKE_REQUIRED_DEFINITIONS)
+unset(CMAKE_REQUIRED_LIBRARIES)
+
+option(ENABLE_VULKAN "Enable Vulkan render backend" ON)
+option(ENABLE_OPENGL "Enable OpenGL render backend" ON)
 
 # Include directories (order matters: src/include must come before src/slirp to find debug.h first)
 include_directories(
-    /usr/include/SDL3
-    /home/cuey/local/include
-    /home/cuey/Documents/macemu2/BasiliskII/src/include
-    /home/cuey/Documents/macemu2/BasiliskII/src
-    /home/cuey/Documents/macemu2/BasiliskII/src/Unix
-    /home/cuey/Documents/macemu2/BasiliskII/src/CrossPlatform
-    /home/cuey/Documents/macemu2/BasiliskII/src/uae_cpu
-    /home/cuey/Documents/macemu2/BasiliskII/src/slirp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/Unix
+    ${CMAKE_CURRENT_SOURCE_DIR}/CrossPlatform
+    ${CMAKE_CURRENT_SOURCE_DIR}/uae_cpu
 )
 
 # Define build type
@@ -143,9 +167,8 @@ set(GEN_CPU_SRCS
 set(UNIX_SRCS
     Unix/main_unix.cpp
     Unix/sys_unix.cpp
-    dummy/clip_dummy.cpp
+    SDL/clip_sdl.cpp
     Unix/ether_unix.cpp
-    Unix/posix_sem.cpp
     Unix/serial_unix.cpp
     Unix/timer_unix.cpp
     Unix/disk_sparsebundle.cpp
@@ -169,27 +192,21 @@ set(CROSS_PLATFORM_SRCS
     CrossPlatform/sigsegv.cpp
 )
 
-# Slirp source files (files in src/slirp/ directory)
-set(SLIRP_SRCS
-    slirp/bootp.c
-    slirp/cksum.c
-    slirp/debug.c
-    slirp/if.c
-    slirp/ip_icmp.c
-    slirp/ip_input.c
-    slirp/ip_output.c
-    slirp/mbuf.c
-    slirp/misc.c
-    slirp/sbuf.c
-    slirp/slirp.c
-    slirp/socket.c
-    slirp/tcp_input.c
-    slirp/tcp_output.c
-    slirp/tcp_subr.c
-    slirp/tcp_timer.c
-    slirp/tftp.c
-    slirp/udp.c
-)
+# User-mode networking ("ether slirp") uses the system libslirp. The old copy
+# in src/slirp/ is no longer built here.
+find_package(PkgConfig)
+if(PkgConfig_FOUND)
+    pkg_check_modules(SLIRP IMPORTED_TARGET slirp>=4.1)
+endif()
+option(ENABLE_SLIRP "User-mode networking through libslirp" ${SLIRP_FOUND})
+if(ENABLE_SLIRP AND NOT SLIRP_FOUND)
+    message(FATAL_ERROR "ENABLE_SLIRP needs libslirp development files and pkg-config")
+endif()
+if(ENABLE_SLIRP)
+    set(SLIRP_SRCS Unix/net_slirp.cpp)
+else()
+    message(WARNING "libslirp not found: building without 'ether slirp' networking")
+endif()
 
 # Video backends. Each backend defines VideoInit(), so exactly one is
 # selected per build via VIDEO_BACKEND. Render backends (GL/Vulkan) are
@@ -214,9 +231,9 @@ endif()
 set(VULKAN_ENABLED OFF)
 if(ENABLE_VULKAN)
     find_library(SHADERC_LIBRARY NAMES shaderc_shared shaderc
-                 HINTS /tmp/opencode/usr/lib64 /usr/lib64 /home/cuey/Documents/macemu2/usr/lib)
+                 HINTS ${CMAKE_CURRENT_SOURCE_DIR}/shaderc/lib)
     find_path(SHADERC_INCLUDE_DIR shaderc/shaderc.hpp
-              HINTS /tmp/opencode/usr/include /usr/include /home/cuey/Documents/macemu2/usr/include)
+              HINTS ${CMAKE_CURRENT_SOURCE_DIR}/shaderc/include)
     if(SHADERC_LIBRARY AND SHADERC_INCLUDE_DIR)
         set(VULKAN_ENABLED ON)
         list(APPEND VIDEO_SRCS SDL/video_vk.cpp)
@@ -277,17 +294,19 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         -O3
         -march=native
         -fomit-frame-pointer
-        -fstrict-aliasing
+        -fno-strict-aliasing
         -ftree-vectorize
     )
 endif()
 
 # ============================================================
-# SDL3 linking (use system library directly to avoid custom build's heap corruption)
-target_link_libraries(basilisk2
-    PRIVATE
-        /usr/lib64/libSDL3.so.0.4.22
-)
+# SDL3 linking
+find_package(Threads REQUIRED)
+target_link_libraries(basilisk2 PRIVATE SDL3::SDL3 Threads::Threads)
+if(ENABLE_SLIRP)
+    target_compile_definitions(basilisk2 PRIVATE HAVE_SLIRP=1)
+    target_link_libraries(basilisk2 PRIVATE PkgConfig::SLIRP)
+endif()
 
 # ============================================================
 # Include directories for SDL3 and system headers
@@ -295,9 +314,7 @@ target_link_libraries(basilisk2
 
 target_include_directories(basilisk2
     PRIVATE
-        /usr/include/SDL3
         ${CMAKE_BINARY_DIR}
-        /home/cuey/Documents/macemu2/BasiliskII/src/include
 )
 
 # ============================================================
@@ -310,8 +327,12 @@ target_compile_definitions(basilisk2
         USE_SDL3
         USE_SDL_VIDEO
         USE_SDL_AUDIO
-        ENABLE_OPENGL
         HAVE_SIGINFO_T
+        HAVE_SIGACTION=1
+        HAVE_MMAP_VM=1
+        HAVE_MMAP_ANONYMOUS=1
+        HAVE_SYS_MMAN_H=1
+        $<$<BOOL:${ENABLE_DIRECT_ADDRESSING}>:DIRECT_ADDRESSING=1>
         DATADIR="/usr/share/basilisk2"
 )
 
@@ -324,7 +345,7 @@ target_compile_definitions(basilisk2
 set(FSR_ROOT "")
 mark_as_advanced(FSR_ROOT)
 
-if(DEFINED FSR_ROOT AND EXISTS "${FSR_ROOT}/include")
+if(FSR_ROOT AND EXISTS "${FSR_ROOT}/include")
     set(HAVE_FSR ON)
     include_directories(${FSR_ROOT}/include)
     target_compile_definitions(basilisk2 PRIVATE HAVE_FSR)
@@ -352,10 +373,6 @@ include_directories(${OPENGL_INCLUDE_DIR})
 find_package(Vulkan REQUIRED)
 include_directories(${VULKAN_HEADERS_INCLUDE_DIR})
 
-# Set up Vulkan/GL render options
-option(ENABLE_VULKAN "Enable Vulkan render backend" OFF)
-option(ENABLE_OPENGL "Enable OpenGL render backend" ON)
-
 if(VULKAN_ENABLED)
     include_directories(${SHADERC_INCLUDE_DIR})
     target_compile_definitions(basilisk2 PRIVATE ENABLE_VULKAN)
@@ -366,7 +383,7 @@ endif()
 if(ENABLE_OPENGL)
     target_compile_definitions(basilisk2 PRIVATE ENABLE_OPENGL)
     find_package(OpenGL REQUIRED)
-    target_link_libraries(basilisk2 PRIVATE ${OPENGL_opengl_LIBRARY} ${OPENGL_glesv2_LIBRARY})
+    target_link_libraries(basilisk2 PRIVATE OpenGL::GL)
     message(STATUS "OpenGL render backend enabled")
 endif()
 
