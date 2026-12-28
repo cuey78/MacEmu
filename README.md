@@ -7,7 +7,9 @@ GTK4 preferences editor written in Rust.
 ## Repository layout
 
 - `BasiliskII/src/` — emulator sources (C/C++, CMake). The build uses only:
-  - `SDL/` — SDL3 video driver, GL/Vulkan backends, SDL audio, `SDLMain.m`
+  - `SDL/` — SDL3 video driver, GL/Vulkan backends, SDL audio (plus
+    `SDLMain.m`, a Cocoa entry point only used by the old autoconf macOS
+    build; not compiled by this CMake build)
   - `Unix/` — platform layer (main, sys, timers, disk, serial, prefs, slirp net)
   - `CrossPlatform/` — blit routines, vm_alloc, sigsegv handler
   - `uae_cpu/` + `gen_cpu/` — 68k CPU emulation (generated tables)
