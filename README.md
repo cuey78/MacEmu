@@ -1,5 +1,7 @@
 # MacEmu
 
+--- VERY MUCH TEST SOFTWARE --- 
+
 Basilisk II 68k Macintosh emulator, trimmed to a Linux/SDL3 build with three
 interchangeable video backends (Vulkan, OpenGL, SDL_Renderer fallback), plus a
 GTK4 preferences editor written in Rust.
